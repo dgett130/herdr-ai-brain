@@ -1,0 +1,7 @@
+dist/
+__pycache__/
+# Development mode (see README)
+.dev
+# Herdr's editor files: `herdr-app check` writes them into the folder it checks
+gpui-kit.d.ts
+jsconfig.json

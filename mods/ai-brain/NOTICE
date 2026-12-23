@@ -1,0 +1,8 @@
+AI Brain
+Copyright (c) 2026 Diego Gettatelli
+
+AI Brain is based on Loci (https://github.com/homebodify/herdr-loci), whose
+memory panel it started from. Loci is released under the MIT License,
+copyright (c) 2026 Loci contributors. The parts of AI Brain that come from
+Loci keep that copyright; the whole is released under the MIT License (see
+LICENSE).

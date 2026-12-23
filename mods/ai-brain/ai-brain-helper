@@ -1,0 +1,761 @@
+#!/usr/bin/env python3
+"""Read-only view of Claude Code memory on this machine, for the AI Brain panel in Herdr.
+
+Commands (all print JSON, except `read` and `version`):
+  agents                 projects with a memory folder (~/.claude/projects/<project>/memory)
+  tree <agent-id>        files with their frontmatter description and size
+  read <agent-id> <path> the file's text
+  graph <agent-id>       nodes (core / external / skill), groups and reference edges
+  overview <agent-id>    tree + graph in one call
+  health <agent-id>      memory checks: broken refs, missing paths, format, secrets, the MEMORY.md index
+  pulse <agent-id> <since>  live activity since `since` (epoch secs): writes, reads, prompts
+  version                this helper's version
+
+Runs with any Python 3.9+: native Windows, Linux, WSL (also on a Windows home under /mnt/c)
+and macOS. The home folder comes from `~` (HOME, or USERPROFILE on Windows).
+"""
+import hashlib
+import json
+import os
+import posixpath
+import re
+import sys
+import time
+from datetime import datetime
+
+VERSION = "1.0.0"  # this helper's version; the panel reads it with `version`
+HOME = os.path.expanduser("~")
+CLAUDE_PROJECTS = os.path.join(HOME, ".claude/projects")
+CACHE = os.path.join(HOME, ".cache/ai-brain")
+
+
+def cache_json(name, default):
+    try:
+        with open(os.path.join(CACHE, name), encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+def save_cache(name, value):
+    os.makedirs(CACHE, exist_ok=True)
+    tmp = os.path.join(CACHE, name + "." + str(os.getpid()) + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(value, f)
+    try:
+        os.replace(tmp, os.path.join(CACHE, name))
+    except PermissionError:
+        # Windows refuses the rename while another process has the file open: skip this save,
+        # the next call writes it again.
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
+def list_agents():
+    """Claude Code memory: every ~/.claude/projects/<project>/memory folder that holds notes."""
+    out = []
+    cc = CLAUDE_PROJECTS
+    labels = cache_json("projects.json", {})
+    known = dict(labels)
+    for d in sorted(os.listdir(cc)) if os.path.isdir(cc) else []:
+        mem = os.path.join(cc, d, "memory")
+        if not os.path.isdir(mem) or not any(n.endswith(".md") for n in os.listdir(mem)):
+            continue
+        out.append({"id": "claude-" + d, "name": project_label(os.path.join(cc, d), labels), "kind": "local", "dir": mem})
+    if labels != known:
+        save_cache("projects.json", labels)
+    return out
+
+
+def find_agent(agent_id):
+    for a in list_agents():
+        if a["id"] == agent_id:
+            return a
+    raise SystemExit(f"unknown agent {agent_id}")
+
+
+def description(text):
+    if not text.startswith("---"):
+        return None
+    end = text.find("\n---", 3)
+    for line in text[3:end if end > 0 else 0].splitlines():
+        if line.startswith("description:"):
+            return line.split(":", 1)[1].strip().strip("\"'")
+    return None
+
+
+def read_text(a, path):
+    full = os.path.realpath(os.path.join(a["dir"], path))
+    if not full.startswith(os.path.realpath(a["dir"]) + os.sep):
+        return None
+    try:
+        with open(full, encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def tree(a):
+    mt = {}
+    files = []
+    for root, dirs, names in os.walk(a["dir"]):
+        dirs[:] = [d for d in dirs if d != ".git"]
+        for n in names:
+            p = os.path.join(root, n)
+            rel = os.path.relpath(p, a["dir"]).replace(os.sep, "/")  # memory paths always use "/"
+            files.append((rel, os.path.getsize(p)))
+            mt[rel] = os.path.getmtime(p)
+    result = []
+    for path, size in sorted(files):
+        if os.path.basename(path) == ".DS_Store":
+            continue
+        desc = None
+        if path.endswith(".md") and size < 512 * 1024:
+            desc = description(read_text(a, path) or "")
+        result.append({"path": path, "size": size, "description": desc, "mtime": mt.get(path, 0)})
+    # The newest file time: when the memory last changed.
+    return {"id": a["id"], "name": a["name"], "kind": a["kind"],
+            "updated": int(max(mt.values(), default=0)), "files": result}
+
+
+def is_core(path):
+    """Core notes: Claude Code keeps them at the root of the memory folder (MEMORY.md is their index)."""
+    return path.endswith(".md") and "/" not in path
+
+
+def graph(a):
+    """Nodes (every .md file: core / external / skill, sized by length), groups and reference edges."""
+    t = tree(a)
+    paths = [f["path"] for f in t["files"] if f["path"].endswith(".md")]
+    texts = {p: read_text(a, p) or "" for p in paths}
+    sizes = {f["path"]: f["size"] for f in t["files"]}
+    descs = {f["path"]: f["description"] for f in t["files"]}
+    nodes = []
+    for p in paths:
+        kind = "core" if is_core(p) else "skill" if p.startswith("skills/") else "external"
+        stem = os.path.splitext(p)[0]
+        if kind == "core":
+            group = stem
+        elif kind == "skill":
+            group = "skills"
+        else:
+            group = stem.split("/")[0] if "/" in stem else "external"
+        label = os.path.basename(stem) if os.path.basename(stem) not in ("SKILL", "MEMORY") else os.path.basename(os.path.dirname(stem)) or "MEMORY"
+        nodes.append({"path": p, "kind": kind, "group": group, "size": sizes.get(p, 0), "label": label, "description": descs.get(p)})
+    # References: [[path]] (wiki links) and markdown links to .md files.
+    by_stem = {os.path.splitext(p)[0]: p for p in paths}
+    wiki = re.compile(r"\[\[([^\]|#]+)")
+    link = re.compile(r"\]\(([^)#\s]+\.md)")
+    edges = set()
+    for p in paths:
+        body = texts.get(p) or ""
+        base = os.path.dirname(p)
+        targets = [m.strip() for m in wiki.findall(body)]
+        # Links are relative to the file, or (as memory indexes often write them) to the root.
+        for m in link.findall(body):
+            if "://" not in m:
+                targets += [posixpath.normpath(posixpath.join(base, m)), posixpath.normpath(m)]
+        for tgt in targets:
+            tgt = tgt.removesuffix(".md")
+            q = by_stem.get(tgt) or by_stem.get(tgt.lstrip("./"))
+            if q and q != p:
+                edges.add(tuple(sorted((p, q))))
+    for f in t["files"]:
+        f["core"] = is_core(f["path"])
+    return {"id": a["id"], "nodes": nodes, "edges": [list(e) for e in sorted(edges)], "tree": t}
+
+
+SECRET_PATTERNS = [
+    ("API key", r"\bsk-(?:let-|proj-|ant-)?[A-Za-z0-9_\-]{20,}"),
+    ("GitHub token", r"\bgh[pousr]_[A-Za-z0-9]{30,}"),
+    ("Slack token", r"\bxox[abpr]-[A-Za-z0-9\-]{10,}"),
+    ("AWS key", r"\bAKIA[0-9A-Z]{16}\b"),
+    ("private key", r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
+]
+STATUS_WORDS = r"\b(currently|in progress|pending|wip|todo|as of|for now|right now|next step|진행 중|대기|현재|지금 상태|미확인)\b"
+
+# MEMORY.md load limit (code.claude.com/docs/en/memory, auto memory; errors, "Memory index is over its
+# read limit"): only the first 200 lines or 25KB load at session start, whichever comes first. Claude
+# Code warns near the limit and asks to rewrite the index under 140 lines. KB = 1000 bytes.
+INDEX_MAX_LINES, INDEX_MAX_BYTES = 200, 25_000
+INDEX_NEAR_LINES, INDEX_NEAR_BYTES = 140, 20_000
+
+
+def index_loaded(text):
+    """MEMORY.md's text as Claude Code loads it: without the YAML frontmatter and the block-level
+    HTML comments (comments inside code fences stay)."""
+    lines = text.splitlines()
+    if lines and lines[0].strip() == "---":
+        for n in range(1, len(lines)):
+            if lines[n].strip() == "---":
+                lines = lines[n + 1:]
+                break
+    out, fence, comment = [], None, False
+    for ln in lines:
+        s = ln.strip()
+        if comment:
+            comment = "-->" not in s
+            continue
+        if fence:
+            fence = None if s.startswith(fence) else fence
+        elif s.startswith(("```", "~~~")):
+            fence = s[:3]
+        elif s.startswith("<!--"):
+            end = s.find("-->", 4)
+            if end < 0:
+                comment = True
+                continue
+            if not s[end + 3:].strip():
+                continue  # a whole-line comment
+        out.append(ln)
+    return "\n".join(out)
+
+
+def index_size_issue(text):
+    """(severity, detail) when MEMORY.md is over or near its load limit, else None."""
+    loaded = index_loaded(text)
+    lines, size = len(loaded.splitlines()), len(loaded.encode("utf-8"))
+    kb = f"{size / 1000:.1f}".removesuffix(".0")
+    if lines > INDEX_MAX_LINES or size > INDEX_MAX_BYTES:
+        return "high", f"{lines} lines / {kb} KB: everything past line 200 (or 25 KB) is not loaded"
+    if lines > INDEX_NEAR_LINES or size > INDEX_NEAR_BYTES:
+        return "low", "near the 200-line / 25 KB load limit"
+    return None
+
+
+def is_listed(path, index):
+    """Whether the text of MEMORY.md lists the note at `path`: a markdown link to it, a [[wiki link]]
+    to its name, or its file name."""
+    name = posixpath.basename(path)
+    stem = name.removesuffix(".md")
+    for target in re.findall(r"\]\(<?([^)>#\s]+)", index):
+        if posixpath.normpath(target).lstrip("./") == path:
+            return True
+    for target in re.findall(r"\[\[([^\]|#]+)", index):
+        t = target.strip().removesuffix(".md").lstrip("./")
+        if t in (stem, path.removesuffix(".md")):
+            return True
+    return re.search(r"(?<![\w.\-])" + re.escape(name) + r"(?![\w\-])", index) is not None
+
+
+def health(a):
+    """Deterministic memory checks; each issue: kind, severity (high/medium/low), path, detail."""
+    g = graph(a)
+    t = g["tree"]
+    files = {f["path"]: f for f in t["files"]}
+    md = [p for p in files if p.endswith(".md")]
+    texts = {p: read_text(a, p) or "" for p in md}
+    issues = []
+    add = lambda kind, sev, path, detail: issues.append({"kind": kind, "severity": sev, "path": path, "detail": detail})
+
+    # 1. Broken references: [[path]] / markdown links to memory files that don't exist, and
+    #    paths on this machine (~/..., /home/...) that no longer exist. Code (fenced or inline) is
+    #    skipped, skills are third-party docs and skipped, and archives only get a low note.
+    stems = {os.path.splitext(p)[0] for p in md}
+    wiki = re.compile(r"\[\[([^\]|#\"',]+)")
+    link = re.compile(r"\]\(([^)#\s]+\.md)\)")
+    localpath = re.compile(r"(?<![\w/])(~/[\w.\-/]+|/home/[\w.\-]+/[\w.\-/]+)")
+    code = re.compile(r"```.*?```|`[^`\n]*`", re.S)
+    archived = lambda p: "/archive/" in "/" + p or p.startswith(("history/", "archive/"))
+    exists = lambda tgt: tgt in stems or any(s2.endswith("/" + tgt) for s2 in stems)
+    for p in md:
+        if p.startswith("skills/"):
+            continue
+        raw_body = texts.get(p) or ""
+        body = code.sub(" ", raw_body)
+        base = os.path.dirname(p)
+        bad = []
+        for target in {m.strip() for m in wiki.findall(body)}:
+            if " " in target.strip() and "/" not in target:
+                continue  # prose in double brackets, not a path
+            tgt = target.removesuffix(".md").lstrip("./")
+            if not exists(tgt):
+                bad.append(f"[[{target}]]")
+        for target in set(link.findall(body)):
+            if "://" in target:
+                continue
+            rel = os.path.splitext(posixpath.normpath(posixpath.join(base, target)))[0]
+            root = os.path.splitext(posixpath.normpath(target))[0].lstrip("./")
+            if not exists(rel) and not exists(root):
+                bad.append(f"({target})")
+        if bad:
+            add("broken-ref", "low" if archived(p) else "high", p,
+                f"{len(bad)} link(s) to memory files that don't exist: " + ", ".join(bad[:3]) + ("…" if len(bad) > 3 else ""))
+        missing = []
+        for raw in sorted(set(localpath.findall(raw_body))):
+            path = raw.rstrip(".,:;)`'\"")
+            if any(c in path for c in "<>*$"):
+                continue
+            full = os.path.expanduser(path)
+            if full.startswith(HOME) and not os.path.exists(full) and path not in missing:
+                missing.append(path)
+        if missing:
+            add("missing-path", "low" if archived(p) else "medium", p,
+                f"{len(missing)} path(s) no longer on this machine: " + ", ".join(missing[:3]) + ("…" if len(missing) > 3 else ""))
+
+    # 2. Format: frontmatter and description.
+    for p in md:
+        # Index files and a skill's supporting docs don't need their own frontmatter.
+        if os.path.basename(p) == "MEMORY.md" or (p.startswith("skills/") and os.path.basename(p) != "SKILL.md"):
+            continue
+        body = texts.get(p) or ""
+        d = description(body) if body.startswith("---") else None
+        if not body.startswith("---"):
+            add("format", "medium", p, "no frontmatter (name/description)")
+        elif not d:
+            add("format", "medium", p, "frontmatter has no description")
+        elif len(d) > 300:
+            add("format", "low", p, f"description is long ({len(d)} characters); one line is easier to scan")
+        elif len(d) < 15:
+            add("format", "low", p, "description is very short")
+
+    # 3. Secrets: things that look like keys or tokens (shown masked).
+    for p in md:
+        body = texts.get(p) or ""
+        for label, pat in SECRET_PATTERNS:
+            m = re.search(pat, body)
+            if m:
+                s = m.group(0)
+                add("secret", "high", p, f"looks like a {label} ({s[:6]}…{s[-3:]}); memory should never hold secrets")
+
+    # 4. The index: MEMORY.md over its load limit, and notes it doesn't list (Claude only sees
+    #    those if it opens them by chance). Without a MEMORY.md, nothing: the panel shows it empty.
+    if "MEMORY.md" in texts:
+        loaded = index_loaded(texts["MEMORY.md"])
+        size = index_size_issue(texts["MEMORY.md"])
+        if size:
+            add("index-size", size[0], "MEMORY.md", size[1])
+        for p in md:
+            if os.path.basename(p) != "MEMORY.md" and not is_listed(p, loaded):
+                add("unindexed", "medium", p, "not listed in MEMORY.md: Claude doesn't see it unless it opens it by chance")
+
+    rank = {"high": 0, "medium": 1, "low": 2}
+    issues.sort(key=lambda i: (rank[i["severity"]], i["kind"], i["path"]))
+    return {"id": a["id"], "issues": issues}
+
+
+# ---------------------------------------------------------------------------------------------
+# Claude Code transcripts: ~/.claude/projects/<project>/<session>.jsonl
+#
+# Claude Code does not document this format. Everything this helper assumes about it is in this
+# block (transcript_line, and the TRANSCRIPT_* names), so a format change is fixed here only.
+# What it relies on, as seen in Claude Code 2.x:
+# - one JSON object per line, appended; the last line may still be half written;
+# - "type" names the line: "user" (a prompt, or a tool's output), "assistant" (text and tool
+#   calls), "attachment" (context Claude Code adds to a turn), "ai-title" (the session's title)
+#   and many service lines ("file-history-snapshot", "mode", "api-request-blob", ...);
+# - "timestamp", ISO 8601 ("2026-12-19T15:41:00.123Z"), on user, assistant and attachment lines
+#   (many service lines have none);
+# - "cwd", the session's working folder, on user, assistant and attachment lines;
+# - assistant "message.content": a list of blocks; a tool call is {"type": "tool_use", "name",
+#   "input"};
+# - user "message.content": a string, or a list of blocks where a tool's output is a
+#   "tool_result" block; "isMeta", "isSidechain" (a subagent) and "isCompactSummary" mark user
+#   lines the person did not type;
+# - attachment "attachment.type": "edited_text_file" is the notice that a file changed on disk.
+#
+# How a line counts (decided with the person, keep it so):
+# - read or write only from the assistant's tool calls: Read is a read; Edit, Write and MultiEdit
+#   a write; a memory path in any other tool's input (Bash, Grep...) is a read;
+# - a read from an attachment line that names a memory path, except "edited_text_file";
+# - service lines (file-history snapshots, tool output, chat text) repeat paths and never count;
+# - a prompt typed by the person (not meta, sidechain, compact summary, tool output, nor text
+#   starting with "<") puts MEMORY.md in context: the caller turns it into a "context" event.
+# ---------------------------------------------------------------------------------------------
+TRANSCRIPT_TOOLS = {"Read": "read", "Edit": "write", "Write": "write", "MultiEdit": "write"}
+TRANSCRIPT_NOTE = r"([A-Za-z0-9_.\-]+\.md)"  # a memory note's file name, right after the marker
+
+
+def transcript_time(value):
+    """Epoch seconds of a transcript timestamp, or None."""
+    if not isinstance(value, str):
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def transcript_line(raw, marker):
+    """Interpret one transcript line (bytes or str, without its newline) for the memory folder
+    whose path contains `marker` ("/projects/<project>/memory/"). Pure: no I/O. Returns a dict:
+      json    the line is a JSON object
+      type    its "type" (None if missing)
+      ts      its "timestamp" in epoch secs (None if missing or unreadable)
+      title   the session title, on "ai-title" lines
+      cwd     the session's working folder, if the line has one
+      prompt  True for a prompt the person typed
+      hits    [(note file name, "read" | "write")], each pair once
+    """
+    info = {"json": False, "type": None, "ts": None, "title": None, "cwd": None, "prompt": False, "hits": []}
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8", "replace")
+    try:
+        obj = json.loads(raw)
+    except ValueError:
+        return info
+    if not isinstance(obj, dict):
+        return info
+    kind = obj.get("type")
+    info.update(json=True, type=kind if isinstance(kind, str) else None, ts=transcript_time(obj.get("timestamp")))
+    if isinstance(obj.get("cwd"), str):
+        info["cwd"] = obj["cwd"]
+    if kind == "ai-title" and isinstance(obj.get("aiTitle"), str):
+        info["title"] = obj["aiTitle"]
+    msg = obj.get("message") if isinstance(obj.get("message"), dict) else {}
+    content = msg.get("content")
+    blocks = [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
+    # Paths are compared with "/" only: Windows paths arrive as "C:\\Users\\..." inside JSON.
+    find = lambda text: re.findall(re.escape(marker) + TRANSCRIPT_NOTE, text.replace("\\\\", "/").replace("\\/", "/"))
+    if kind == "user":
+        # User lines never count as reads: a typed prompt, or a tool's output (service text).
+        if any(b.get("type") == "tool_result" for b in blocks):
+            return info
+        typed = content if isinstance(content, str) else " ".join(
+            b.get("text", "") for b in blocks if b.get("type") == "text" and isinstance(b.get("text"), str))
+        info["prompt"] = bool(info["ts"] is not None and not obj.get("isMeta") and not obj.get("isSidechain")
+                              and not obj.get("isCompactSummary") and typed.strip()
+                              and not typed.lstrip().startswith("<"))
+        return info
+    hits = []
+    if kind == "assistant":
+        for b in blocks:
+            if b.get("type") == "tool_use":
+                op = TRANSCRIPT_TOOLS.get(b.get("name"), "read")
+                hits += [(n, op) for n in find(json.dumps(b.get("input") or {}))]
+    elif kind == "attachment":
+        att = obj.get("attachment") if isinstance(obj.get("attachment"), dict) else {}
+        if att.get("type") != "edited_text_file":
+            hits = [(n, "read") for n in find(json.dumps(obj))]
+    seen = set()
+    info["hits"] = [h for h in hits if not (h in seen or seen.add(h))]
+    return info
+
+
+def transcript_cwd(proj_dir, folder):
+    """The working folder of a project's sessions, from its transcripts' "cwd" (newest first, a
+    few hundred lines each). The one whose name Claude Code turned into `folder` wins; otherwise
+    the first seen. None without transcripts."""
+    try:
+        logs = sorted((fn for fn in os.listdir(proj_dir) if fn.endswith(".jsonl")),
+                      key=lambda fn: -os.path.getmtime(os.path.join(proj_dir, fn)))
+    except OSError:
+        return None
+    first = None
+    for fn in logs[:3]:
+        try:
+            with open(os.path.join(proj_dir, fn), "rb") as f:
+                for _, raw in zip(range(300), f):
+                    if b'"cwd"' not in raw:
+                        continue
+                    cwd = transcript_line(raw, "\0")["cwd"]
+                    if cwd and project_folder(cwd) == folder:
+                        return cwd
+                    first = first or cwd
+        except OSError:
+            continue
+    return first
+
+
+# ---------------------------------------------------------------------------------------------
+# Project names: the last part of the project's real working folder ("home" for the user folder).
+# ---------------------------------------------------------------------------------------------
+def project_folder(path):
+    """The folder name Claude Code gives a working folder: every character but A-Z a-z 0-9 is "-"."""
+    return re.sub(r"[^A-Za-z0-9]", "-", path)
+
+
+def is_home(path):
+    """Whether `path` (Windows, WSL or POSIX spelling) is a user's home folder."""
+    p = path.replace("\\", "/").rstrip("/")
+    if re.fullmatch(r"(?i)(?:[a-z]:|/mnt/[a-z])?/(?:users|home)/[^/]+", p) or p in ("/root", "/var/root"):
+        return True
+    return p.lower() == HOME.replace("\\", "/").rstrip("/").lower()
+
+
+def label_of_path(path):
+    """A project's name from its working folder: the last part of the path, or "home"."""
+    p = path.replace("\\", "/").rstrip("/")
+    if is_home(p) or not p:
+        return "home"
+    return p.split("/")[-1] or "home"
+
+
+def label_of_folder(folder):
+    """A project's name from its folder name alone (no transcript says where it runs).
+    "C--Users-me-Work-my-app" and "-home-me-my-app" lose their separators, so the path is rebuilt
+    from the folders that exist on this disk; what is left over is the name (a deleted folder)."""
+    m = re.fullmatch(r"([A-Za-z])--(.*)", folder)
+    if m:
+        roots, rest = [m.group(1).upper() + ":/", "/mnt/" + m.group(1).lower() + "/"], m.group(2)
+    elif folder.startswith("-"):
+        roots, rest = ["/"], folder[1:]
+    else:
+        return folder
+
+    def walk(base, rest, depth):
+        if not rest or depth > 12:
+            return base, rest
+        try:
+            entries = os.listdir(base)
+        except OSError:
+            return base, rest
+        best = (base, rest)
+        for e in entries:
+            s = project_folder(e)
+            if s and (rest == s or rest.startswith(s + "-")) and os.path.isdir(os.path.join(base, e)):
+                found = walk(os.path.join(base, e), rest[len(s) + 1:], depth + 1)
+                if len(found[1]) < len(best[1]):
+                    best = found
+                if not best[1]:
+                    break
+        return best
+
+    for root in roots:
+        if os.path.isdir(root):
+            path, left = walk(root, rest, 0)
+            if not left:
+                return label_of_path(path)
+            if path != root:
+                return left  # the folders above it exist, the project's own folder is gone
+            break
+    # Nothing on this disk: drop a home prefix ("Users-me-", "home-me-") and keep the rest.
+    left = re.sub(r"^(?:Users|home)-[^-]+-?", "", rest)
+    return left or "home"
+
+
+def project_label(proj_dir, labels):
+    """The name shown for a Claude Code project folder. `labels` caches names found from
+    transcripts (they never change); names guessed from the folder are worked out again."""
+    folder = os.path.basename(proj_dir)
+    if folder in labels:
+        return labels[folder]
+    cwd = transcript_cwd(proj_dir, folder)
+    if cwd:
+        labels[folder] = label_of_path(cwd)
+        return labels[folder]
+    return label_of_folder(folder)
+
+
+# ---------------------------------------------------------------------------------------------
+# LIVE: reading the transcripts incrementally.
+#
+# State per project in CACHE/pulse-<project>.json: for each transcript how far it was read (up
+# to the last complete line), a fingerprint of its start (to notice a file shortened or replaced),
+# its title and format counters; plus the recent events, so every caller gets the events after
+# its own `since` whoever read the lines first. An event is returned when its time is after
+# `since`, as always; or when it was read after `since` (`seen`) and stamped at most LATE_GRACE
+# before it: a line written late (a long tool call is stamped when it began) is not lost, and
+# lines written while no panel was looking are not replayed as if they were happening now.
+# ---------------------------------------------------------------------------------------------
+PULSE_TAIL = 400000         # a transcript seen for the first time: only its last 400 KB (no replay)
+PULSE_CATCH_UP = 16 << 20   # more than this unread (the panel was hidden long): look at the tail again
+PULSE_KEEP = 600            # seconds of events kept in the state
+PULSE_MAX_EVENTS = 500
+LATE_GRACE = 120            # seconds a line may be stamped before it is written
+MTIME_SLACK = 2             # seconds a file's modification time may lag the clock
+WRITE_ECHO = (-5, 300)      # a file time from 5 s before to 5 min after a session's write of that note is that write
+FORMAT_NOT_JSON = 20        # this many lines in a row that are not JSON objects: format not recognized
+FORMAT_NO_TIME = 5          # ... user/assistant/attachment lines in a row without a readable timestamp
+FORMAT_NO_VALID = 2000      # ... lines in a row without both type and timestamp (seen: up to 799)
+FINGERPRINT = 256           # bytes at the start of a transcript that identify it
+
+
+def fingerprint(head):
+    """(length, hash) of a transcript's first line, at most FINGERPRINT bytes."""
+    nl = head.find(b"\n")
+    head = head[:nl + 1] if nl >= 0 else head
+    return len(head), hashlib.sha1(head).hexdigest()
+
+
+def read_new_lines(path, size, fs):
+    """Complete lines of `path` not read yet. `fs` is its state from the last call (None the first
+    time) and is updated in place. Returns (lines, first): `first` when the file was looked at
+    from its tail (first time, shortened, replaced, or too far behind)."""
+    with open(path, "rb") as f:
+        same = False
+        if fs.get("off") is not None and fs["off"] <= size and size - fs["off"] <= PULSE_CATCH_UP:
+            same = fingerprint(f.read(fs.get("hl", 0)))[1] == fs.get("hh")
+        if same:
+            start, first, cut = fs["off"], False, fs.get("cut", False)
+            f.seek(0)  # same file, maybe grown past a first line that was not complete yet
+            fs["hl"], fs["hh"] = fingerprint(f.read(FINGERPRINT))
+        else:
+            fs.clear()
+            fs["hl"], fs["hh"] = fingerprint(f.read(FINGERPRINT))
+            start = max(0, size - PULSE_TAIL)
+            first, cut = True, start > 0
+        f.seek(start)
+        data = f.read(max(0, size - start))
+    if cut:  # started inside a line: it begins after the next newline
+        nl = data.find(b"\n")
+        if nl < 0:
+            fs.update(off=start + len(data), cut=True)
+            return [], first
+        start, data = start + nl + 1, data[nl + 1:]
+    end = data.rfind(b"\n")  # a last line without its newline is still being written: next time
+    fs.update(off=start + end + 1, cut=False)
+    return data[:end].split(b"\n") if end >= 0 else [], first
+
+
+def format_check(fs, info):
+    """Update a transcript's format counters with one interpreted line."""
+    if not info["json"]:
+        fs["nj"] = fs.get("nj", 0) + 1
+        fs["nv"] = fs.get("nv", 0) + 1
+        return
+    fs["nj"] = 0
+    if info["type"] in ("user", "assistant", "attachment"):
+        fs["nt"] = 0 if info["ts"] is not None else fs.get("nt", 0) + 1
+    fs["nv"] = 0 if info["type"] and info["ts"] is not None else fs.get("nv", 0) + 1
+
+
+def format_verdict(fs):
+    """{"ok": true} or {"ok": false, "reason": ...} for one transcript's counters."""
+    if fs.get("nj", 0) >= FORMAT_NOT_JSON:
+        return {"ok": False, "reason": f"transcript lines are not JSON objects ({fs['nj']} in a row)"}
+    if fs.get("nt", 0) >= FORMAT_NO_TIME:
+        return {"ok": False, "reason": f"user/assistant lines have no readable timestamp ({fs['nt']} in a row)"}
+    if fs.get("nv", 0) >= FORMAT_NO_VALID:
+        return {"ok": False, "reason": f"no line with type and timestamp in the last {fs['nv']} lines"}
+    return {"ok": True}
+
+
+def mark_echoes(file_events, session_events):
+    """File-time writes that a session's write of the same note explains (the tool call is stamped before
+    the file changes; a permission prompt can hold it for minutes): they get that session and `echo`, so
+    the panel re-reads the note without a second LIVE row."""
+    writes = {}
+    for e in session_events:
+        if e.get("op") == "write" and e.get("agent"):
+            writes.setdefault(e["path"], []).append(e)
+    out = []
+    for e in file_events:
+        match = [w for w in writes.get(e["path"], ()) if WRITE_ECHO[0] <= e["t"] - w["t"] <= WRITE_ECHO[1]]
+        out.append({**e, "agent": max(match, key=lambda w: w["t"])["agent"], "echo": True} if match else e)
+    return out
+
+
+def pulse(a, since):
+    """Live activity of one memory folder since `since` (epoch secs): files written, and memory
+    files that Claude Code sessions read or wrote (tool calls in the project's transcripts).
+    `live` says whether the transcripts were understood."""
+    now = time.time()
+    events = []  # file times first; with transcripts, those a session's write explains are marked (mark_echoes)
+    titles = {}
+    live = {"ok": True}
+    for root, dirs, names in os.walk(a["dir"]):
+        dirs[:] = [d for d in dirs if d != ".git"]
+        for n in names:
+            p = os.path.join(root, n)
+            try:
+                m = os.path.getmtime(p)
+            except OSError:
+                continue
+            if m > since and n.endswith(".md"):
+                events.append({"path": os.path.relpath(p, a["dir"]).replace(os.sep, "/"), "t": m, "op": "write"})
+    if a["id"].startswith("claude-"):
+        proj = os.path.dirname(a["dir"])
+        folder = os.path.basename(proj)
+        marker = "/projects/" + folder + "/memory/"
+        has_index = os.path.isfile(os.path.join(a["dir"], "MEMORY.md"))
+        state_name = "pulse-" + project_folder(folder) + ".json"
+        state = cache_json(state_name, {})
+        # `now` always moves forward between calls (time.time() can repeat within a clock tick on
+        # Windows): the next caller's `since` is this `now`, and lines read now must come after it.
+        last = state.get("now")
+        if isinstance(last, (int, float)) and now <= last < now + 60:
+            now = last + 0.001
+        files = state.get("files") if isinstance(state.get("files"), dict) else {}
+        recent = state.get("events") if isinstance(state.get("events"), list) else []
+        logs = [fn for fn in os.listdir(proj) if fn.endswith(".jsonl")]
+        for fn in [fn for fn in files if fn not in logs]:
+            del files[fn]  # a transcript that is gone
+        for fn in logs:
+            fp = os.path.join(proj, fn)
+            try:
+                st = os.stat(fp)
+            except OSError:
+                continue
+            # Untouched since `since`, and nothing left unread. File times can lag the clock (on
+            # Windows by a clock tick), hence the slack.
+            if st.st_mtime < since - MTIME_SLACK and files.get(fn, {}).get("off", st.st_size) >= st.st_size:
+                continue
+            fs = files.setdefault(fn, {})
+            try:
+                lines, first = read_new_lines(fp, st.st_size, fs)
+            except OSError:
+                continue
+            fs["mt"] = st.st_mtime
+            agent = fn[:8]
+            for raw in lines:
+                info = transcript_line(raw, marker)
+                format_check(fs, info)
+                if info["title"]:
+                    fs["title"] = info["title"]
+                ts = info["ts"]
+                if ts is None:
+                    continue
+                seen = ts if first else max(ts, now)
+                if info["prompt"] and has_index:
+                    recent.append({"path": "MEMORY.md", "t": ts, "op": "context", "agent": agent, "seen": seen})
+                for name, op in info["hits"]:
+                    recent.append({"path": name, "t": ts, "op": op, "agent": agent, "seen": seen})
+            if fs.get("title"):
+                titles[agent] = fs["title"]
+        # The newest session tells whether Claude Code still writes the format described above.
+        newest = max((fs for fs in files.values() if "mt" in fs), key=lambda fs: fs["mt"], default=None)
+        if newest is not None:
+            live = format_verdict(newest)
+        recent = [e for e in recent if isinstance(e, dict) and all(k in e for k in ("path", "t", "op", "agent", "seen"))]
+        events = mark_echoes(events, recent)
+        events += [{k: e[k] for k in ("path", "t", "op", "agent")} for e in recent
+                   if e["t"] > since or (e["seen"] > since and e["t"] > since - LATE_GRACE)]
+        # Kept for the next callers: the last minutes only (an older `since` gets them from a first look).
+        recent = sorted((e for e in recent if e["seen"] > now - PULSE_KEEP), key=lambda e: e["seen"])[-PULSE_MAX_EVENTS:]
+        save_cache(state_name, {"now": now, "files": files, "events": recent})
+
+    events.sort(key=lambda e: e["t"])
+    return {"now": now, "events": events[-200:], "titles": titles, "live": live}
+
+
+def main(argv):
+    if not argv:
+        raise SystemExit(__doc__)
+    # The panel reads UTF-8 with "\n": a Windows pipe would be cp1252 with "\r\n".
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", newline="\n")
+    cmd = argv[0]
+    if cmd == "version":
+        print(VERSION)
+    elif cmd == "agents":
+        print(json.dumps([{k: a[k] for k in ("id", "name", "kind")} for a in list_agents()]))
+    elif cmd == "tree" and len(argv) == 2:
+        t = tree(find_agent(argv[1]))
+        for f in t["files"]:
+            f["core"] = is_core(f["path"])
+        print(json.dumps(t))
+    elif cmd == "graph" and len(argv) == 2:
+        print(json.dumps(graph(find_agent(argv[1]))))
+    elif cmd == "health" and len(argv) == 2:
+        print(json.dumps(health(find_agent(argv[1]))))
+    elif cmd == "overview" and len(argv) == 2:
+        # Everything the panel shows for one project, in one call (one start of Python instead of two).
+        a = find_agent(argv[1])
+        g = graph(a)
+        print(json.dumps({"id": a["id"], "tree": g.pop("tree"), "graph": g}))
+    elif cmd == "pulse" and len(argv) == 3:
+        print(json.dumps(pulse(find_agent(argv[1]), float(argv[2]))))
+    elif cmd == "read" and len(argv) == 3:
+        text = read_text(find_agent(argv[1]), argv[2])
+        if text is None:
+            raise SystemExit(f"cannot read {argv[2]}")
+        sys.stdout.write(text)
+    else:
+        raise SystemExit(__doc__)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
