@@ -88,9 +88,16 @@ A layout can also place it as a block (`"mod": "ai-brain"`), or add an **AI Brai
 that opens and closes the panel (`"mod": "ai-brain", "props": { "role": "toggle" }`). `props.pinned`, a list
 of project names, shows those projects first in the picker.
 
+The button works on the space you are looking at: each space opens and closes its own panel, so several can stay
+open at once, and a panel you are not looking at rests.
+
 ## Using it
 
 The header holds the project picker, the search, the Health button, the settings menu (⚙), refresh and close.
+
+A panel shows the memory of the project its space works in: the one Claude Code uses for the folder of the first
+terminal (the root of its git repository, if it is in one). Pick another in the picker and that space keeps it;
+**This space**, at the top, goes back.
 
 - **Click a dot** to read its note beside the brain (under it, in a narrow panel): its description, its
   references and the whole text. Click empty space to close it.
@@ -106,7 +113,8 @@ The header holds the project picker, the search, the Health button, the settings
 In the ⚙ menu, kept for this computer:
 
 - **Reduce motion**: no turning, pulsing or travelling dots.
-- **Quality**: *Full*, or *Light* (fewer lines, half the frame rate) for slower machines.
+- **Quality**: *Full*, or *Light* (fewer lines, half the frame rate) for slower machines. While the computer is
+  busy, *Full* halves its frame rate by itself, then goes back to normal.
 - **Colours**: *Auto* follows Herdr's theme; *Dark* and *Light* choose the brain's colours.
 - **Hide session titles**: LIVE shows "Session 1, 2…" instead of the sessions' titles, for screen sharing.
 

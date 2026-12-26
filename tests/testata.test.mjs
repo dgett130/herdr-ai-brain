@@ -10,7 +10,7 @@ const el = "const el = () => new Proxy({}, { get: () => () => el() });";
 const STUBS = {
   "gpui-kit": `${el} export class View {} export const div = el, svg = el, uniform_list = el; export const PathBuilder = { stroke: () => el() };`,
   "gpui-base": `${el} export const v_flex = el, h_flex = el, TextView = { markdown: el }, Scrollbar = { vertical: el }, InputState = { new: el }, Input = { new: el };`,
-  "herdr": "const f = () => null; export const exec = f, run = f, machines = () => [], shared = f, setShared = f, theme = () => ({}), settings = () => ({}), layout = f, nextCommand = f, notify = f, panes = () => [], focused = f, props = f, window = f, readTextFile = f, appHome = () => '/x', home = () => '/x';",
+  "herdr": "const f = () => null; export const exec = f, run = f, machines = () => [], shared = f, setShared = f, theme = () => ({}), settings = () => ({}), layout = f, nextCommand = f, notify = f, panes = () => [], spaces = () => [], focused = f, props = f, window = f, readTextFile = f, appHome = () => '/x', home = () => '/x';",
 };
 registerHooks({
   resolve: (spec, ctx, next) => (STUBS[spec] !== undefined ? { url: "data:text/javascript," + encodeURIComponent(STUBS[spec]), shortCircuit: true } : next(spec, ctx)),

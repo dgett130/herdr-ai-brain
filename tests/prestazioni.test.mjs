@@ -11,7 +11,7 @@ const el = "const el = () => new Proxy({}, { get: () => () => el() });";
 const STUBS = {
   "gpui-kit": `${el} export class View {} export const div = el, svg = el, uniform_list = el; export const PathBuilder = { stroke: () => el() };`,
   "gpui-base": `${el} export const v_flex = el, h_flex = el, TextView = { markdown: el }, Scrollbar = { vertical: el }, InputState = { new: el }, Input = { new: el };`,
-  "herdr": "const f = () => null; export const exec = f, run = f, machines = () => [], shared = f, setShared = f, theme = () => ({}), settings = () => ({}), layout = f, nextCommand = f, notify = f, panes = () => [], focused = f, props = f, window = f, readTextFile = f, appHome = () => '/x', home = () => '/x';",
+  "herdr": "const f = () => null; export const exec = f, run = f, machines = () => [], shared = f, setShared = f, theme = () => ({}), settings = () => ({}), layout = f, nextCommand = f, notify = f, panes = () => [], spaces = () => [], focused = f, props = f, window = f, readTextFile = f, appHome = () => '/x', home = () => '/x';",
 };
 registerHooks({
   resolve: (spec, ctx, next) => (STUBS[spec] !== undefined ? { url: "data:text/javascript," + encodeURIComponent(STUBS[spec]), shortCircuit: true } : next(spec, ctx)),
@@ -85,4 +85,41 @@ test("the tab-bar button still draws", () => {
   const v = new M.default();
   v.role = "toggle";
   assert.doesNotThrow(() => v.render({}));
+});
+
+// ---- slowing down while the computer is busy (mock-up 11 A)
+
+const F = await import("../mods/ai-brain/force.js"), L = await import("../mods/ai-brain/panel-logic.js");
+// A panel with one made-up note, ticked 60 times as if every redraw were drawn at once.
+function ticks(light, pace) {
+  const v = Object.create(M.default.prototype);
+  const sim = F.createSim({ nodes: [{ path: "a.md", kind: "memory", group: "memory", label: "a", size: 100 }], edges: [] });
+  Object.assign(v, { data: new Map([["p", { sim }]]), agentId: "p", shown: true, picking: false, drag: null, aim: null, yaw: 0, pace });
+  v.light = () => light; v.holoFrame = () => [];
+  let drawn = 0;
+  for (let i = 0; i < 60; i++) v.animTick({ notify: () => { drawn++; v.waitDraw = null; } });
+  return { drawn, yaw: v.yaw, slowed: v.slowed() };
+}
+
+test("slowed down: half the redraws, the same turn; normal again when calm", () => {
+  const busy = L.newPace(); L.paceCut(busy, Date.now());
+  const calm = L.newPace(); L.paceCut(calm, Date.now() - L.PACE.calm);
+  const normal = ticks(false, undefined), slow = ticks(false, busy);
+  assert.equal(normal.drawn, 60); assert.equal(normal.slowed, false);
+  assert.equal(slow.drawn, 30); assert.equal(slow.slowed, true);
+  assert.ok(Math.abs(normal.yaw - slow.yaw) < 1e-9, `${normal.yaw} ${slow.yaw}`);
+  assert.equal(ticks(false, calm).drawn, 60);
+});
+
+test("Light quality is never slowed further", () => {
+  const busy = L.newPace(); L.paceCut(busy, Date.now());
+  const r = ticks(true, busy);
+  assert.equal(r.drawn, 30); assert.equal(r.slowed, false);
+});
+
+test("several panels: a copy rests while another space's is on screen", () => {
+  const all = [P("a", "T1", "ai-brain"), P("b", "T2", "ai-brain")];
+  assert.equal(M.panelShown(up, false, all, "ai-brain", "T2", 0, "T1"), false);
+  assert.equal(M.panelShown(up, false, all, "ai-brain", "T2", 0, "T2"), true);
+  assert.equal(M.panelShown(up, false, all, "ai-brain", "T3", 0, "T1"), false);
 });

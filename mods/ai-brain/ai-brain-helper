@@ -3,6 +3,7 @@
 
 Commands (all print JSON, except `read` and `version`):
   agents                 projects with a memory folder (~/.claude/projects/<project>/memory)
+  where <folder>         the project whose memory a session in that folder uses
   tree <agent-id>        files with their frontmatter description and size
   read <agent-id> <path> the file's text
   graph <agent-id>       nodes (core / external / skill), groups and reference edges
@@ -23,7 +24,7 @@ import sys
 import time
 from datetime import datetime
 
-VERSION = "1.0.0"  # this helper's version; the panel reads it with `version`
+VERSION = "1.1.0"  # this helper's version; the panel reads it with `version`
 HOME = os.path.expanduser("~")
 CLAUDE_PROJECTS = os.path.join(HOME, ".claude/projects")
 CACHE = os.path.join(HOME, ".cache/ai-brain")
@@ -467,6 +468,46 @@ def project_folder(path):
     return re.sub(r"[^A-Za-z0-9]", "-", path)
 
 
+def git_root(folder):
+    """The git repository `folder` is in, as Claude Code takes it for its memory: subfolders and worktrees share
+    their repository's. None outside a repository."""
+    at = folder
+    while True:
+        dot = os.path.join(at, ".git")
+        if os.path.isdir(dot):
+            return at
+        if os.path.isfile(dot):
+            # A worktree: "gitdir: <repository>/.git/worktrees/<name>". Anything else (a submodule) is its own.
+            try:
+                with open(dot, encoding="utf-8", errors="replace") as f:
+                    target = f.read().partition("gitdir:")[2].strip().replace("\\", "/")
+            except OSError:
+                target = ""
+            m = re.match(r"(.+)/\.git/worktrees/[^/]+/?$", target)
+            return os.path.normpath(os.path.join(at, m.group(1))) if m else at
+        up = os.path.dirname(at)
+        if up == at:
+            return None
+        at = up
+
+
+def where(folder):
+    """The project a session in `folder` keeps its memory in: {id, name, has}; has: it holds notes already."""
+    m = re.match(r"([A-Za-z]):[\\/]", folder) if os.name == "posix" else None  # a Windows folder, seen from WSL
+    here = "/mnt/" + m.group(1).lower() + "/" + folder[3:].replace("\\", "/") if m else folder
+    here = here.rstrip("/\\") or here
+    if here.endswith(":"):
+        here += "/"  # a drive's root
+    root = git_root(here) or here
+    if m:  # back to the Windows spelling, which names the project's folder
+        root = re.sub(r"^/mnt/([a-z])(?=/|$)", lambda d: d.group(1).upper() + ":", root)
+    wanted = "claude-" + project_folder(root)
+    for a in list_agents():
+        if a["id"] == wanted or (re.match(r"[A-Za-z]:", root) and a["id"].lower() == wanted.lower()):
+            return {"id": a["id"], "name": a["name"], "has": True}
+    return {"id": wanted, "name": label_of_path(root), "has": False}
+
+
 def is_home(path):
     """Whether `path` (Windows, WSL or POSIX spelling) is a user's home folder."""
     p = path.replace("\\", "/").rstrip("/")
@@ -732,6 +773,8 @@ def main(argv):
         print(VERSION)
     elif cmd == "agents":
         print(json.dumps([{k: a[k] for k in ("id", "name", "kind")} for a in list_agents()]))
+    elif cmd == "where" and len(argv) == 2:
+        print(json.dumps(where(argv[1])))
     elif cmd == "tree" and len(argv) == 2:
         t = tree(find_agent(argv[1]))
         for f in t["files"]:

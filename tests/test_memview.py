@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 from datetime import datetime, timezone
 
 HELPER = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "mods", "ai-brain", "ai-brain-helper")
@@ -512,6 +513,34 @@ class HomeTest(unittest.TestCase):
             f.write("{}")
         self.assertEqual(json.loads(self.run_helper("agents")),
                          [{"id": "claude-" + self.folder, "name": "demo-app", "kind": "local"}])
+
+    def where(self, *parts):
+        return json.loads(self.run_helper("where", os.path.join(self.home, *parts).replace(os.sep, "/")))
+
+    def test_where(self):
+        demo = {"id": "claude-" + self.folder, "name": "demo-app", "has": True}
+        os.makedirs(os.path.join(self.cwd, "src", "deep"))
+        os.makedirs(os.path.join(self.cwd, ".git"))
+        self.assertEqual(self.where("Work", "demo-app"), demo)
+        self.assertEqual(self.where("Work", "demo-app", "src", "deep"), demo)
+
+    def test_where_worktree_and_submodule(self):
+        os.makedirs(os.path.join(self.cwd, ".git", "worktrees", "wt"))
+        for name, target in (("wt", self.cwd + "/.git/worktrees/wt"), ("sub", "../demo-app/.git/modules/sub")):
+            os.makedirs(os.path.join(self.home, "Work", name))
+            with open(os.path.join(self.home, "Work", name, ".git"), "w", encoding="utf-8") as f:
+                f.write("gitdir: " + target + "\n")
+        self.assertEqual(self.where("Work", "wt")["id"], "claude-" + self.folder)
+        self.assertEqual(self.where("Work", "sub"), {
+            "id": "claude-" + mv.project_folder(os.path.join(self.home, "Work", "sub")), "name": "sub", "has": False})
+
+    def test_where_outside_a_repository(self):
+        # The temporary folder may itself be inside a repository, so "outside" is set by hand.
+        new = os.path.join(self.home, "Work", "new-app")
+        with mock.patch.object(mv, "git_root", return_value=None), mock.patch.object(mv, "list_agents", return_value=[
+                {"id": "claude-" + self.folder, "name": "demo-app", "kind": "local", "dir": self.mem}]):
+            self.assertEqual(mv.where(self.cwd), {"id": "claude-" + self.folder, "name": "demo-app", "has": True})
+            self.assertEqual(mv.where(new), {"id": "claude-" + mv.project_folder(new), "name": "new-app", "has": False})
 
     def test_overview(self):
         out = json.loads(self.run_helper("overview", "claude-" + self.folder))

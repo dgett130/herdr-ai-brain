@@ -3,7 +3,8 @@
 // Made-up sessions and panes only.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { agoText, sessionName, panesToName, errorKind, liveState, lastLines, isDevCommand, addFeedRow, sideBySide, SIDE_BY_SIDE } from "../mods/ai-brain/panel-logic.js";
+import { agoText, sessionName, panesToName, errorKind, liveState, lastLines, isDevCommand, addFeedRow, sideBySide, SIDE_BY_SIDE, newPerf, addRender,
+  newPace, paceRender, paceCut, paceSlow, PACE, togglePlan, homeOf, spaceFolder, projectFor, withChoice } from "../mods/ai-brain/panel-logic.js";
 
 test("agoText is English: now, seconds, minutes", () => {
   assert.equal(agoText(0), "now");
@@ -113,4 +114,128 @@ test("sideBySide: the measured width decides, from 760 px; before a measure the 
   assert.equal(sideBySide(null, 700), false);
   assert.equal(sideBySide(null, null), true);
   assert.equal(sideBySide(0, undefined), true);
+});
+
+test("render figures: avg is the mean of every render, recent only of the last ones", () => {
+  const pf = newPerf("2026-12-25T17:31:36.615Z");
+  // A long quiet time, then a short slow burst (as on 25/12/2026): the mean hardly moves, recent does.
+  for (let i = 0; i < 9900; i++) addRender(pf, 5);
+  for (let i = 0; i < 100; i++) addRender(pf, 25);
+  assert.equal(pf.n, 10000);
+  assert.ok(Math.abs(pf.avg - 5.2) < 1e-6, String(pf.avg));
+  assert.ok(pf.recent > 20 && pf.recent < 25, String(pf.recent));
+  assert.equal(pf.max, 25);
+  assert.deepEqual(pf.over, { 10: 100, 20: 100, 40: 0 });
+  assert.equal(pf.since, "2026-12-25T17:31:36.615Z");
+});
+
+test("render figures: the first render, the limits, and cuts left alone", () => {
+  const pf = newPerf("x");
+  assert.equal(addRender(pf, 10), pf); // changed in place
+  assert.equal(pf.avg, 10); assert.equal(pf.recent, 10);
+  assert.deepEqual(pf.over, { 10: 0, 20: 0, 40: 0 }); // exactly at a limit is not over it
+  addRender(pf, 41);
+  assert.deepEqual(pf.over, { 10: 1, 20: 1, 40: 1 });
+  assert.equal(pf.avg, 25.5);
+  assert.equal(pf.cut, 0); assert.deepEqual(pf.cuts, []); assert.deepEqual(pf.slow, []);
+  assert.notEqual(newPerf("a").over, newPerf("b").over); // each record has its own counts
+});
+
+test("slowing down: the slow renders of 25/12/2026 start it about 2 s before the one Herdr interrupted", () => {
+  const p = newPace(), t0 = 1e12;
+  const slow = [[138, 25], [192, 22], [407, 25], [639, 33], [864, 27]];
+  for (const [at, ms] of slow.slice(0, 4)) { paceRender(p, ms, t0 + at); assert.equal(paceSlow(p, t0 + at), false); }
+  paceRender(p, slow[4][1], t0 + slow[4][0]);
+  assert.equal(paceSlow(p, t0 + 864), true);
+});
+
+test("slowing down: not for renders up to 20 ms, nor for slow ones far apart", () => {
+  const p = newPace();
+  for (let i = 0; i < 100; i++) paceRender(p, 20, 1000 + i * 33);
+  assert.equal(paceSlow(p, 5000), false);
+  for (let i = 0; i < 20; i++) paceRender(p, 30, 10000 + i * 600); // 4 in any 2 s
+  assert.equal(paceSlow(p, 10000 + 19 * 600), false);
+  assert.ok(p.hits.length <= PACE.hits);
+});
+
+test("slowing down: an interrupted render starts it at once; it ends after 10 s of calm, and can start again", () => {
+  const p = newPace();
+  paceCut(p, 1000);
+  assert.equal(paceSlow(p, 1000), true);
+  assert.equal(paceSlow(p, 10999), true);
+  paceRender(p, 25, 10999); // one more slow render: the 10 s start again
+  assert.equal(paceSlow(p, 11000), true);
+  assert.equal(paceSlow(p, 20998), true);
+  assert.equal(paceSlow(p, 20999), false);
+  // Back to normal, one slow render is not enough.
+  paceRender(p, 25, 21000);
+  assert.equal(paceSlow(p, 21000), false);
+  paceCut(p, 22000);
+  assert.equal(paceSlow(p, 22000), true);
+});
+
+// ---- one panel per space (mock-up 12)
+
+const pane = (id, tab, extra = {}) => ({ pane: id, tab, mod: null, terminal: null, cwd: null, ...extra });
+const term = (id, tab, cwd = null) => pane(id, tab, { terminal: "t" + id, cwd });
+const brain = (id, tab) => pane(id, tab, { mod: "ai-brain" });
+
+test("the button opens the panel here, beside the first terminal, and leaves the other spaces' panels alone", () => {
+  const all = [term("a", "T1"), brain("m1", "T1"), term("b", "T2"), term("c", "T2")];
+  assert.deepEqual(togglePlan(all, "ai-brain", "T2", ["T2"]), { close: [], open: true, beside: "b" });
+});
+
+test("the button closes only the panel of the tab on screen", () => {
+  const all = [brain("m1", "T1"), brain("m2", "T2"), term("b", "T2")];
+  assert.deepEqual(togglePlan(all, "ai-brain", "T2", ["T2"]), { close: ["m2"], open: false, beside: null });
+});
+
+test("one panel per space: from another tab of the same space it moves there", () => {
+  const all = [term("a", "T1"), brain("m1", "T1"), term("b", "T2"), brain("m3", "T3")];
+  assert.deepEqual(togglePlan(all, "ai-brain", "T2", ["T1", "T2"]), { close: ["m1"], open: true, beside: "b" });
+});
+
+test("the button with no terminal in the tab, or no panes at all", () => {
+  assert.deepEqual(togglePlan([brain("m1", "T1")], "ai-brain", "T2", ["T2"]), { close: [], open: true, beside: null });
+  assert.deepEqual(togglePlan(null, "ai-brain", undefined), { close: [], open: true, beside: null });
+});
+
+test("homeOf: the props it was opened with win over the tab on screen", () => {
+  const all = [brain("m1", "T1"), brain("m2", "T2")];
+  assert.deepEqual(homeOf(all, "ai-brain", { space: "S1", tab: "T1" }, { space: "S2", tab: "T2" }), { space: "S1", tab: "T1" });
+  // Opened by hand (no props), or moved out of the tab it was opened in: the tab on screen.
+  assert.deepEqual(homeOf(all, "ai-brain", null, { space: "S2", tab: "T2" }), { space: "S2", tab: "T2" });
+  assert.deepEqual(homeOf([brain("m2", "T2")], "ai-brain", { space: "S1", tab: "T1" }, { space: "S2", tab: "T2" }), { space: "S2", tab: "T2" });
+  assert.equal(homeOf(all, "ai-brain", null, { space: "S3", tab: "T3" }), null);
+  assert.equal(homeOf(all, "ai-brain", null, null), null);
+});
+
+test("spaceFolder: the panel's tab first, then the space's terminals, then its own folder", () => {
+  const space = { id: "S1", machine: null, folder: "C:\\Work\\start", tabs: [{ id: "T1" }, { id: "T2" }] };
+  const all = [term("x", "T9", "C:\\Work\\other"), term("a", "T1", "C:\\Work\\site"), term("b", "T2", "C:\\Work\\recipes")];
+  assert.equal(spaceFolder(all, "T2", space), "C:/Work/recipes");
+  assert.equal(spaceFolder([all[0], all[1], brain("m", "T2")], "T2", space), "C:/Work/site");
+  assert.equal(spaceFolder([all[0]], "T2", space), "C:/Work/start");
+  assert.equal(spaceFolder(all, "T2", { ...space, machine: "server" }), null);
+  assert.equal(spaceFolder([], "T1", { ...space, folder: "" }), null);
+  assert.equal(spaceFolder(all, "T1", undefined), null);
+});
+
+test("projectFor: the choice, then the space's own project, never another project's memory", () => {
+  const ids = ["claude-a", "claude-b"], own = { id: "claude-b", name: "b", has: true };
+  assert.equal(projectFor({ choice: "claude-a", own, ids }), "claude-a");
+  assert.equal(projectFor({ choice: "claude-gone", own, ids }), "claude-b");
+  assert.equal(projectFor({ own, last: "claude-a", ids }), "claude-b");
+  assert.equal(projectFor({ own: { id: "claude-c", name: "c", has: false }, last: "claude-a", ids }), null);
+  assert.equal(projectFor({ last: "claude-b", ids }), "claude-b");
+  assert.equal(projectFor({ last: "claude-gone", ids }), "claude-a");
+  assert.equal(projectFor({}), null);
+});
+
+test("withChoice sets or removes one space's choice, on a copy", () => {
+  const map = { S1: "claude-a" };
+  assert.deepEqual(withChoice(map, "S2", "claude-b"), { S1: "claude-a", S2: "claude-b" });
+  assert.deepEqual(withChoice(map, "S1", null), {});
+  assert.deepEqual(map, { S1: "claude-a" });
+  assert.deepEqual(withChoice(null, "S1", "claude-a"), { S1: "claude-a" });
 });

@@ -33,13 +33,14 @@ function choice(t, ui, id, options, value, onPick) {
 }
 
 // The menu under the gear, right-aligned with the header's close button. A press anywhere else closes it.
-export function settingsMenu(t, ui, s, { onChange, onReset, onClose }) {
+// slowed: the brain is slowed down for now (mock-up 11 A); Quality's second line says so, the only sign of it.
+export function settingsMenu(t, ui, s, { slowed = false, onChange, onReset, onClose }) {
   const S = ui.S();
   // Section titles as in the agent picker.
   const head = (text) => div().px(18).pt(8).pb(4).text_size(S.label).font_semibold().text_color(t.muted).child(text);
-  const text = (name, sub) => v_flex().flex_1().min_w(0).gap(1)
+  const text = (name, sub, col = t.muted) => v_flex().flex_1().min_w(0).gap(1)
     .child(div().text_size(S.label).text_color(t.foreground).child(name))
-    .child(div().text_size(S.tiny + 1).text_color(t.muted).child(sub));
+    .child(div().text_size(S.tiny + 1).text_color(col).child(sub));
   const row = (id) => h_flex().id(id).min_h(42).mx(8).px(10).py(4).gap(10).items_center().rounded(6)
     .bg(ui.alpha(t.foreground, 0)).hover((st) => st.bg(t.hover));
   // A switch row: the whole row is the control.
@@ -47,15 +48,15 @@ export function settingsMenu(t, ui, s, { onChange, onReset, onClose }) {
     .on_click((_e, cx) => onChange(name, !s[name], cx))
     .child(text(label, sub)).child(toggleSwitch(t, ui, s[name]));
   // A pills row: only the pills react (a click on the row around them would fire too).
-  const choiceRow = (name, label, sub, options) => row(`lm-set-row-${name}`)
-    .child(text(label, sub)).child(choice(t, ui, `lm-set-${name}`, options, s[name], (k, cx) => onChange(name, k, cx)));
+  const choiceRow = (name, label, sub, options, col) => row(`lm-set-row-${name}`)
+    .child(text(label, sub, col)).child(choice(t, ui, `lm-set-${name}`, options, s[name], (k, cx) => onChange(name, k, cx)));
   const changed = nonDefault(s).length > 0;
   return v_flex().id("lm-settings-menu").absolute().top(42).right(10).w(292).py(6).rounded(10).border_1().border_color(t.input ?? t.border)
     .bg(t.popover ?? t.chrome).shadow_lg().overflow_hidden()
     .on_mouse_down_out((_e, cx) => onClose(cx))
     .child(head("DISPLAY"))
     .child(switchRow("reduceMotion", "Reduce motion", "Stop rotation and pulses"))
-    .child(choiceRow("quality", "Quality", "Light: fewer lines, lower frame rate", [["light", "Light"], ["full", "Full"]]))
+    .child(choiceRow("quality", "Quality", slowed ? "Slowed down: the computer is busy" : "Light: fewer lines, lower frame rate", [["light", "Light"], ["full", "Full"]], slowed ? t.foreground : t.muted))
     .child(choiceRow("colours", "Colours", "Auto follows the Herdr theme", [["auto", "Auto"], ["dark", "Dark"], ["light", "Light"]]))
     .child(head("PRIVACY"))
     .child(switchRow("hideTitles", "Hide session titles", "For screen sharing: LIVE shows Session 1, 2…"))

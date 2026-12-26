@@ -126,6 +126,10 @@ network.
   - Reduce motion stops the turning, drifting, travelling dots and growing rings; rings keep a fixed size
     and fade.
   - Light quality draws a lighter hologram at half the frame rate.
+  - Full quality slows down by itself while the computer is busy: the same drawing at half the frame rate,
+    turning as fast. It starts after 5 renders over 20 ms within 2 s, or one interrupted by Herdr, and ends
+    after 10 s without either. The only sign is Quality's second line in the menu, in the foreground colour:
+    "Slowed down: the computer is busy".
   - Colours: Auto follows Herdr's theme. Dark or Light change only the canvas. If that is the opposite of
     Herdr's theme, the canvas paints its own background (`#111720` or `#fcfcfd`).
   - Hide session titles shows "Session 1, 2…" and "titles hidden".
@@ -147,7 +151,17 @@ network.
   ai-brain`, or add a layout block `"mod": "ai-brain"`. The tab-bar button is a block with
   `props: {role: "toggle"}`; `props.side: "left"` pads it left (10px), otherwise it is padded right (6px).
   `props.pinned` lists project names to show first.
-- **Mod** `mods/ai-brain/`, `mod.json` `{"place":"none","title":"AI Brain","focusable":true,"version":"1.0.0"}`:
+- **One panel per space**: the button opens the panel in the tab on screen, beside its first terminal, passing
+  `props: {space, tab}`, and gives the keyboard back to the pane that had it. It closes that tab's panel only; a
+  panel in another tab of the same space moves here. It is lit when the tab on screen has the panel.
+  - The project: the one picked by hand for that space, else the helper's `where` for the folder of the first
+    terminal in the panel's tab (then in the space, then the space's folder). It is looked up again when that
+    folder has changed for 2 s. A project without notes shows the empty state, never another project.
+  - The picker starts with THIS SPACE, which removes the choice made by hand.
+  - Not followed: Claude Code's `autoMemoryDirectory` and `CLAUDE_CODE_PROJECT_DIR_NAME`, which keep the memory
+    elsewhere.
+  - A panel placed by the layout is one for every space and shows the project picked last.
+- **Mod** `mods/ai-brain/`, `mod.json` `{"place":"none","title":"AI Brain","focusable":true,"version":"1.1.0"}`:
   - `main.js`: the view and both roles;
   - `force.js`: groups packed on a flattened spiral, biggest in the middle, and the simulation that places
     the dots before they are folded onto the brain;
@@ -156,7 +170,8 @@ network.
   - `legend.js`, `settings.js`, `states.js`: drawing only;
   - `settings-store.js`: shared keys `aiBrain.reduceMotion.v1`, `.quality.v1`, `.colours.v1`,
     `.hideTitles.v1`;
-  - `main.js` also keeps `aiBrain.agent.v1` and `.legend.v1`;
+  - `main.js` also keeps `aiBrain.spaces.v1` (`{space id: project id}`, picked by hand), `.agent.v1` (picked last, in a
+    panel placed by the layout) and `.legend.v1`;
   - `panel-logic.js`: pure decisions;
   - `helper.js`: finds Python;
   - icons `icons/*.svg` (16×16 viewBox, `currentColor`).
@@ -165,8 +180,8 @@ network.
   `prev-agent`, `agent:<name>`, `search:<text>`, `search-clear`, `refresh`, `settings`,
   `quality[:light|full]`, `reduce-motion`, `hide-titles`, `colours:auto|dark|light`, `settings-reset`.
 - **Herdr**:
-  - App calls: `exec`, `run("pane.split"|"pane.close"|"pane.rename"|"layout.toggle"|"layout.hide")`, `panes()`,
-    `focused()`, `layout()`, `window()`, `props()`, `shared`/`setShared`, `theme()`, `settings()`
+  - App calls: `exec`, `run("pane.split"|"pane.close"|"pane.focus"|"pane.rename"|"layout.toggle"|"layout.hide")`, `panes()`,
+    `spaces()`, `focused()`, `layout()`, `window()`, `props()`, `shared`/`setShared`, `theme()`, `settings()`
     (`ui_font_size`, `font_family`, `zoom`), `nextCommand()`, `appHome()`, `home()`, `readTextFile`.
   - From gpui: `PathBuilder` + `window.paint_path` for lines, `TextView.markdown`, and `InputState`/`Input`.
   - Events: `on_scroll_wheel`, `on_mouse_down/move/up` (left and right), `on_hover`, `on_mouse_down_out`,
@@ -184,6 +199,8 @@ network.
   - `agents`: `[{id: "claude-<folder>", name, kind}]` for project folders whose `memory/` has a `.md`. The
     name is the last part of the sessions' working folder, taken from a transcript's `cwd` and cached; it is
     "home" for the user folder, or else rebuilt from the folder name.
+  - `where <folder>`: `{id, name, has}`, the project whose memory a session in that folder uses: the root of its git
+    repository (a worktree counts as its repository), else the folder itself. `has`: it has notes.
   - `overview <id>`: `{tree: {files: [{path, size, description, mtime, core}]}, graph: {nodes: [{path,
     kind, group, size, label}], edges: [[a, b]]}}`. Edges come from `[[wiki links]]` and markdown links to
     `.md` files, resolved against the file or the root.

@@ -1,5 +1,6 @@
 // Small decisions of the panel, kept pure (no import from Herdr) so tests run in Node: the LIVE rows (one per
-// event), their age and names, which panes to name "AI Brain", what kind of error the helper gave, and which commands are for development.
+// event), their age and names, which panes to name "AI Brain", what kind of error the helper gave, the render
+// figures and when to slow down, one panel per space, and which commands are for development.
 
 // How long ago, for a LIVE row: "now" under 10 s, then seconds, then minutes.
 export function agoText(ms) {
@@ -68,6 +69,90 @@ export const SIDE_BY_SIDE = 760;
 export function sideBySide(measured, layoutWidth) {
   const w = Number(measured) > 0 ? Number(measured) : Number(layoutWidth) > 0 ? Number(layoutWidth) : 960;
   return w >= SIDE_BY_SIDE;
+}
+
+// The render figures (shared key aiBrain.perf.v1), from `since` on. n, avg, max and over cover every finished render:
+// avg is their real mean. recent is a moving average of about the last 50: the record is saved when a render is
+// interrupted, so recent shows that bad moment, not the whole time. An interrupted render never finishes: it is
+// counted in cut, not in n, avg or max.
+export function newPerf(since) {
+  return { since, n: 0, avg: 0, recent: 0, max: 0, over: { 10: 0, 20: 0, 40: 0 }, cut: 0, cuts: [], slow: [] };
+}
+// Adds a finished render of `ms` to pf, in place: it runs on every render, so it creates nothing.
+export function addRender(pf, ms) {
+  pf.n++;
+  pf.avg += (ms - pf.avg) / pf.n;
+  pf.recent = pf.n === 1 ? ms : pf.recent * 0.98 + ms * 0.02;
+  if (ms > pf.max) pf.max = ms;
+  if (ms > 10) pf.over[10]++;
+  if (ms > 20) pf.over[20]++;
+  if (ms > 40) pf.over[40]++;
+  return pf;
+}
+
+// When Full quality slows down by itself, from 30 to 15 frames a second (mock-up 11 A, 26/12/2026): the computer is
+// busy when `hits` renders in `within` ms took longer than `ms`, or Herdr interrupted one; back to normal after
+// `calm` ms without either. Fewer renders make an interruption less likely; each one takes just as long.
+export const PACE = Object.freeze({ ms: 20, hits: 5, within: 2000, calm: 10000 });
+export function newPace() { return { slow: false, hits: [], last: 0 }; }
+// A finished render of `ms`, at the time `now`.
+export function paceRender(p, ms, now) {
+  if (ms <= PACE.ms) return;
+  p.last = now;
+  p.hits = p.hits.filter((t) => now - t <= PACE.within); p.hits.push(now);
+  if (p.hits.length >= PACE.hits) p.slow = true;
+}
+// An interrupted render, found at the time `now`.
+export function paceCut(p, now) { p.last = now; p.slow = true; }
+// Slowed down at the time `now`? Goes back to normal here.
+export function paceSlow(p, now) {
+  if (p.slow && now - p.last >= PACE.calm) { p.slow = false; p.hits = []; }
+  return p.slow;
+}
+
+// ---- One panel per space (mock-up 12, 26/12/2026) ----
+// all: panes(); mod: this mod's folder; tab: the tab on screen; tabs: the ids of all the tabs of its space.
+
+// What the tab-bar button does. The panel is in this tab: close it. Otherwise open it here, beside the tab's first
+// terminal, and close the one in another tab of the same space, if any (one per space: it moves). The other
+// spaces' panels are left alone.
+export function togglePlan(all, mod, tab, tabs = []) {
+  const mine = (all ?? []).filter((p) => p.mod === mod), here = mine.filter((p) => p.tab === tab);
+  if (here.length) return { close: here.map((p) => p.pane), open: false, beside: null };
+  return { close: mine.filter((p) => tabs.includes(p.tab)).map((p) => p.pane), open: true,
+    beside: (all ?? []).find((p) => p.tab === tab && p.terminal)?.pane ?? null };
+}
+
+// The space and tab a copy of the panel lives in: the ones it was opened with (its props), or the ones on screen
+// while it is drawn. null when no pane of this mod is there.
+export function homeOf(all, mod, props, shown) {
+  const has = (tab) => Boolean(tab) && (all ?? []).some((p) => p.mod === mod && p.tab === tab);
+  if (has(props?.tab) && props.space) return { space: props.space, tab: props.tab };
+  return shown?.space && has(shown.tab) ? { space: shown.space, tab: shown.tab } : null;
+}
+
+// The folder a space works in: where the first terminal of the panel's tab is now, else the first one of the space,
+// else the folder its new terminals start in. "/" only, so it goes through wsl.exe unchanged. null on another machine.
+export function spaceFolder(all, tab, space) {
+  if (!space || space.machine) return null;
+  const tabs = (space.tabs ?? []).map((x) => x.id), term = (p) => p.terminal && p.cwd;
+  const at = (all ?? []).find((p) => p.tab === tab && term(p)) ?? (all ?? []).find((p) => tabs.includes(p.tab) && term(p));
+  return (at?.cwd || space.folder || "").replace(/\\/g, "/") || null;
+}
+
+// The project a space's panel shows: the one chosen by hand there; else the space's own (own: the helper's `where`),
+// null while it has no notes; else, with no folder to go by, the last one picked or the first.
+export function projectFor({ choice = null, own = null, last = null, ids = [] }) {
+  if (choice && ids.includes(choice)) return choice;
+  if (own) return own.has ? own.id : null;
+  return ids.includes(last) ? last : ids[0] ?? null;
+}
+
+// The hand-made choices, { space: project id }, with one set, or taken away (id null: back to the space's own).
+export function withChoice(map, space, id) {
+  const next = { ...(map && typeof map === "object" ? map : {}) };
+  if (id) next[space] = id; else delete next[space];
+  return next;
 }
 
 // Commands for measuring and testing the panel (ai-brain.<command>): they run only in development mode (a `.dev`

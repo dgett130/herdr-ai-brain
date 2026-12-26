@@ -6,7 +6,7 @@ import { View, div, svg, PathBuilder } from "gpui-kit";
 import { createSim, step, collide, ALPHA_MIN } from "./force.js";
 import { window as herdrWindow } from "herdr";
 import { v_flex, h_flex, TextView, InputState, Input } from "gpui-base";
-import { exec, run, shared, setShared, theme, settings, layout, nextCommand, panes, focused, props as blockProps, appHome, home, readTextFile } from "herdr";
+import { exec, run, shared, setShared, theme, settings, layout, nextCommand, panes, focused, spaces, props as blockProps, appHome, home, readTextFile } from "herdr";
 import { createMemview } from "./helper.js";
 // The approved mock-ups (G): settings menu, legend, empty/loading/error states, names without overlaps, light colours.
 import { palette, palettes } from "./palette.js";
@@ -15,22 +15,28 @@ import { readSettings, nonDefault, writeSetting, resetSettings, migrateKeys } fr
 import { settingsButton, settingsMenu } from "./settings.js";
 import { legend as legendFull, legendMini, legendTabs, legendLayout } from "./legend.js";
 import { emptyState, loadingState, errorState } from "./states.js";
-import { agoText, sessionName, panesToName, errorKind, liveState, isDevCommand, addFeedRow, sideBySide } from "./panel-logic.js";
+import { agoText, sessionName, panesToName, errorKind, liveState, isDevCommand, addFeedRow, sideBySide, newPerf, addRender, newPace, paceRender, paceCut, paceSlow, togglePlan, homeOf, spaceFolder, projectFor, withChoice } from "./panel-logic.js";
 
 const PANEL = "ai-brain-panel";
-// The tab-bar button opens the panel as a split pane (pane.split {mod}) beside the tab's first terminal, and closes it.
-const memoryPane = () => panes().find((p) => p.mod === MOD_DIR);
+// The tab-bar button opens the panel as a split pane (pane.split {mod}) beside the tab's first terminal, and closes it:
+// one panel per space, each with its own project (mock-up 12; panel-logic.js togglePlan).
+const memoryPane = (tab = focused()?.tab) => { const mine = panes().filter((p) => p.mod === MOD_DIR); return mine.find((p) => p.tab === tab) ?? mine[0]; };
 function toggleMemoryPane() {
   // A layout that places the panel itself: show or hide that node (a pane as well would be a second copy).
   const node = panelNode();
   if (node) { run("layout.toggle", { id: node.id }); return; }
-  const open = memoryPane();
-  if (open) { run("pane.close", { pane: open.pane }); return; }
-  const tab = focused()?.tab, mine = panes().filter((p) => p.tab === tab && p.terminal);
-  // The first terminal: the panel goes to its right, between the first and the second agent.
-  run("pane.split", { pane: mine[0]?.pane, direction: "right", mod: MOD_DIR, props: {} });
+  const at = focused(), tab = at?.tab, space = spaces().find((s) => s.id === at?.space);
+  const plan = togglePlan(panes(), MOD_DIR, tab, (space?.tabs ?? []).map((x) => x.id));
+  // Beside the first terminal: the panel goes to its right, between the first and the second agent. It is told which
+  // space and tab it is in, and the keyboard goes back to the pane that had it (a new pane takes it).
+  if (plan.open) {
+    run("pane.split", { ...(plan.beside ? { pane: plan.beside } : {}), direction: "right", mod: MOD_DIR, props: { space: at?.space, tab } });
+    const back = at?.pane ?? plan.beside; if (back) run("pane.focus", { pane: back });
+  }
+  for (const pane of plan.close) run("pane.close", { pane });
 }
 const PICKED = "aiBrain.agent.v1"; // the project picked last (until 19/12/2026 under an older name: settings-store.js RENAMED)
+const SPACES = "aiBrain.spaces.v1"; // the projects picked by hand, one per space: { space id: project id }
 const HEAT = "#f97316"; // the accent orange, the same in every theme
 // A note's kind colour (core orange, skills amber, external warm white) is in palette.js (G), dark and light: the
 // note card's dot shows it; the brain colours its dots by age.
@@ -58,11 +64,12 @@ const QUALITY = "aiBrain.quality.v1";
 // shown, decision of 19/12/2026) and a pane of this mod sits in that tab, not behind another pane
 // zoomed there. When it can't tell which copy this is (a layout block of the mod, or no pane of it) or no tab
 // is known, it counts as shown; the render check (animTick) still stops a copy that isn't drawn.
-export function panelShown(win, hidden, all, mod, tab, blocks = 0) {
+export function panelShown(win, hidden, all, mod, tab, blocks = 0, home = null) {
   if (win && !win.visible) return false;
   if (hidden) return false;
   const mine = (all ?? []).filter((p) => p.mod === mod);
   if (!mine.length || !tab || blocks > 0) return true;
+  if (home && home !== tab) return false; // each space has its panel: this copy's is in another tab
   return mine.some((p) => p.tab === tab && !all.some((q) => q.tab === tab && q.zoomed && q.pane !== p.pane));
 }
 // The header's first row on a narrow panel (I, defect B): the search gives way first, down to search[0], and only
@@ -138,7 +145,8 @@ function splitFrontmatter(text) {
 // ---- The tab-bar button ----
 
 function toggle(side) {
-  const node = panelNode(), t = theme(), on = Boolean(memoryPane()) || Boolean(node && !node.hidden);
+  // Lit when the panel is in the tab on screen: another space's panel doesn't count.
+  const tab = focused()?.tab, node = panelNode(), t = theme(), on = node ? !node.hidden : panes().some((p) => p.mod === MOD_DIR && p.tab === tab);
   return h_flex().size_full().when(side === "left", (el) => el.pl(10)).when(side !== "left", (el) => el.pr(6)).items_center().bg(t.chrome).border_b(1).border_color(t.border)
     .child(h_flex().id("toggle-ai-brain").h(26).px(8).gap(5).flex_none().items_center().rounded(6)
       .text_size(12).bg(on ? t.selected : t.chrome).text_color(on ? t.foreground : t.muted)
@@ -242,7 +250,10 @@ export default class AiBrain extends View {
     // (props().pane is only given to pane-header mods), so every pane of this mod without a name gets one: that is
     // the new one, never a pane already named (panel-logic.js).
     later(cx, () => { for (const pane of panesToName(panes(), MOD_DIR, blockProps()?.pane ?? null)) run("pane.rename", { pane, name: "AI Brain" }); });
-    this.agents = []; this.agentId = shared(PICKED) ?? null; this.picking = false;
+    this.agents = []; this.agentId = null; this.picking = false;
+    // Where this copy lives ({ space, tab }), known once it is drawn; null in a layout block, which is one for every
+    // space and shows the project picked last. own: the space's own project ({ id, name, has }), from its folder.
+    this.drawn = false; this.home = null; this.homed = false; this.own = null; this.folder = null; this.folderNext = null;
     this.data = new Map();
     this.pts = null; this.yaw = 0.7; this.pitch = -0.28; this.bz = 1; this.zx = 0; this.zy = 0;
     this.trail = new Map(); this.ctxPulse = new Map(); this.born = new Map(); this.agentCol = new Map(); this.agentTitle = new Map(); this.aim = null; this.pendingAim = null; this.lastDrag = 0; this.p3 = new Map(); this.ringCache = null;
@@ -271,7 +282,8 @@ export default class AiBrain extends View {
     });
     // Off screen (another tab, a minimised window, a hidden layout node) the panel asks the helper nothing; back
     // on screen, LIVE looks back 15 s again, not over the whole time away.
-    cx.timer.every(60000, (cx) => { if (!hidden() && this.shown) this.loadAgent(cx, this.agentId, false); });
+    // A space with no notes yet looks for them again.
+    cx.timer.every(60000, (cx) => { if (hidden() || !this.shown) return; if (this.home && !this.agentId) this.loadAgents(cx, true); else this.loadAgent(cx, this.agentId, false); });
     cx.timer.every(2000, (cx) => {
       if (!this.shown) { this.pulseSince = null; return; }
       if (hidden() || this.pulsing || !this.agentId || !this.data.get(this.agentId)?.sim) return;
@@ -307,9 +319,18 @@ export default class AiBrain extends View {
       });
     });
     cx.timer.every(500, (cx) => {
-      const h = hidden(); if (this.wasHidden && !h) this.loadAgents(cx); this.wasHidden = h;
-      // The animation runs only while the panel is on screen; coming back, one redraw catches up.
-      const shown = this.forceShown || this.shownNow(); if (shown && !this.shown) cx.notify(); this.shown = shown;
+      // The space it was opened in, known before it is drawn when its props say it.
+      if (!this.home && !panelNode()) this.home = homeOf(panes(), MOD_DIR, blockProps(), null);
+      // The animation runs only while the panel is on screen; coming back, one redraw catches up, and notes read
+      // more than a minute ago are read again.
+      const shown = this.forceShown || this.shownNow(), back = shown && !this.shown; this.shown = shown;
+      if (back) cx.notify();
+      // The projects are read once the panel is on screen and its space is known (or it is drawn without one):
+      // never another project's memory first.
+      if (hidden()) this.wasHidden = true;
+      else if (shown && (this.home || this.drawn || panelNode()) && (this.wasHidden || (this.home && !this.homed))) { this.wasHidden = false; this.loadAgents(cx); }
+      else if (back && this.fetchedAt && Date.now() - this.fetchedAt > 60000) this.loadAgent(cx, this.agentId, false);
+      if (shown) this.followSpace(cx);
       // Health results arrive in the background; redraw once when a new one lands.
       if (this.healthAt && this.healthAt !== this.healthSeen) { this.healthSeen = this.healthAt; cx.notify(); }
     });
@@ -322,7 +343,7 @@ export default class AiBrain extends View {
         const i = this.agents.findIndex((a) => a.id === this.agentId), n = this.agents.length;
         const d = this.current();
         if ((c === "next-agent" || c === "prev-agent") && n) this.pick(this.agents[(i + (c === "next-agent" ? 1 : n - 1)) % n].id, cx);
-        else if (c.startsWith("grow:")) { const me = memoryPane(); if (me) run("pane.resize", { pane: me.pane, direction: "left", px: Number(c.slice(5)) }); }
+        else if (c.startsWith("grow:")) { const me = memoryPane(this.home?.tab); if (me) run("pane.resize", { pane: me.pane, direction: "left", px: Number(c.slice(5)) }); }
         else if (c === "legend") setShared("aiBrain.legend.v1", shared("aiBrain.legend.v1") === false);
         else if (c === "test-error") this.testError = true;
         else if (c === "test-context") this.ctxPulse.set("MEMORY.md", { t: Date.now(), agent: null });
@@ -385,7 +406,8 @@ export default class AiBrain extends View {
   }
 
   // One animation step, only while the panel is on screen (this.shown): the brain turns all the time, and the
-  // hologram is rebuilt (half of it per tick; light quality: all of it, every other tick).
+  // hologram is rebuilt (half of it per tick; light quality: all of it, every other tick). While the computer is
+  // busy, full quality draws every other tick too: the same drawing, turning as fast (mock-up 11 A).
   animTick(cx) {
     const d = this.current();
     if (!d?.sim || !this.shown || this.picking) return;
@@ -395,8 +417,9 @@ export default class AiBrain extends View {
     // Asked to redraw a second ago and not drawn since: this copy is not on screen (a tab not shown). Only a
     // cheap redraw request twice a second, to notice when it is drawn again.
     if (this.waitDraw && Date.now() - this.waitDraw > 1000) { if (this.frame % 15 === 0) cx.notify(); return; }
-    if (light && this.frame % 2) return;
-    const k = light ? 2 : 1;
+    const halved = light || this.slowed();
+    if (halved && this.frame % 2) return;
+    const k = halved ? 2 : 1;
     if (this.drag?.moved) this.lastDrag = Date.now();
     else if (still) { /* reduce motion (G): no turning by itself nor toward a note; only a drag turns the brain */ }
     else if (this.aim && Date.now() < this.aim.until) { const df = Math.atan2(Math.sin(this.aim.yaw - this.yaw), Math.cos(this.aim.yaw - this.yaw)); this.yaw += df * (k === 1 ? 0.07 : 1 - Math.pow(0.93, k)); }
@@ -421,6 +444,9 @@ export default class AiBrain extends View {
   // Quality (shared key aiBrain.quality.v1, command ai-brain.quality): "light" draws a lighter hologram at half
   // the frame rate; anything else is the full one.
   light() { return shared(QUALITY) === "light"; }
+  // Full quality slowed down for now, because the computer is busy (panel-logic.js PACE). Light never is: it
+  // already draws at half the frame rate.
+  slowed() { return paceSlow((this.pace ??= newPace()), Date.now()) && !this.light(); }
 
   // Is the panel on screen? The window is shown and in front, and a pane of this mod sits in the tab on screen
   // (not behind another zoomed pane). Read by the 500 ms timer; the animation only reads the result.
@@ -428,7 +454,7 @@ export default class AiBrain extends View {
     let blocks = 0;
     const walk = (n) => { if (n?.content?.mod === MOD_DIR && n.content.props?.role !== "toggle") blocks++; for (const c of n?.children ?? []) walk(c); };
     walk(layout());
-    return panelShown(herdrWindow?.(), this.panelHidden(), panes(), MOD_DIR, focused()?.tab, blocks);
+    return panelShown(herdrWindow?.(), this.panelHidden(), panes(), MOD_DIR, focused()?.tab, blocks, this.home?.tab);
   }
 
   // Paths whose name, path or description contain every word of the search, or null without one.
@@ -519,19 +545,46 @@ export default class AiBrain extends View {
     this.aim = { yaw: Math.atan2(-p[0], p[2]), until: Date.now() + 6000 };
   }
 
-  loadAgents(cx) {
+  // The folder this copy's space works in, "/" only; null when it can't tell (panel-logic.js).
+  folderNow() { return this.home ? spaceFolder(panes(), this.home.tab, spaces().find((s) => s.id === this.home.space)) : null; }
+
+  // The space's own project follows its first terminal: a folder that changed, and has stayed for 2 s, is looked up
+  // again. A pane moved to another tab finds its place again when drawn.
+  followSpace(cx) {
+    if (!this.home || !this.homed || this.loading) return;
+    if (!panes().some((p) => p.mod === MOD_DIR && p.tab === this.home.tab)) { this.home = null; this.homed = false; cx.notify(); return; }
+    const f = this.folderNow();
+    if (f === this.folder) { this.folderNext = null; return; }
+    if (this.folderNext?.f !== f) { this.folderNext = { f, at: Date.now() }; return; }
+    if (Date.now() - this.folderNext.at >= 2000) { this.folderNext = null; this.loadAgents(cx, true); }
+  }
+
+  // quiet: what is on screen stays while it loads, an error included.
+  loadAgents(cx, quiet = false) {
     const token = ++this.token;
-    this.loading = true; this.error = null; cx.notify();
+    // Noted before any call that can fail: a failed look-up isn't tried again until the folder changes.
+    const folder = this.folderNow(); this.homed = Boolean(this.home); this.folder = folder; this.folderNext = null;
+    if (!quiet) { this.loading = true; this.error = null; cx.notify(); }
     cx.spawn(async (cx) => {
       try {
         const list = JSON.parse(await memview(["agents"]));
         if (token !== this.token) return;
         const PINNED = pinnedNames(), pin = (a) => { const i = PINNED.indexOf(a.name); return i < 0 ? PINNED.length : i; };
         this.agents = list.filter((a) => a.name !== a.id).sort((a, b) => pin(a) - pin(b) || a.name.localeCompare(b.name) || a.kind.localeCompare(b.kind));
-        if (!this.agents.some((a) => a.id === this.agentId)) this.agentId = this.agents[0]?.id ?? null;
-        this.loading = false; this.listed = true; cx.notify();
+        const ids = this.agents.map((a) => a.id);
+        let id;
+        if (this.home) {
+          const own = folder ? JSON.parse(await memview(["where", folder])) : null;
+          if (token !== this.token) return;
+          this.own = own;
+          id = projectFor({ choice: shared(SPACES)?.[this.home.space], own, last: shared(PICKED), ids });
+        } else id = projectFor({ last: this.agentId ?? shared(PICKED), ids });
+        if (id !== this.agentId) this.switchTo(id);
+        this.loading = false; this.listed = true; this.error = null; cx.notify();
         this.loadAgent(cx, this.agentId, true);
-        // Warm the pinned projects (with none pinned, the first three) so switching to them is instant.
+        // Warm the pinned projects (with none pinned, the first three) so switching to them is instant. A space's
+        // panel stays on its own project: nothing to warm.
+        if (this.home) return;
         cx.spawn(async (cx) => {
           for (const a of this.agents.filter((x) => pinnedNames().includes(x.name) && !this.data.has(x.id)).concat(pinnedNames().length ? [] : this.agents.slice(0, 3))) await this.fetchAgent(a.id);
           cx.notify();
@@ -579,16 +632,21 @@ export default class AiBrain extends View {
     });
   }
 
+  // A project chosen by hand. In a space's panel the choice holds for that space; its own project (THIS SPACE in the
+  // picker) goes back to following it.
   pick(id, cx) {
     this.picking = false;
-    if (id === this.agentId) return cx.notify();
-    this.agentId = id; setShared(PICKED, id);
+    const own = this.home && this.own?.id === id ? this.own : null, to = own && !own.has ? null : id;
+    if (this.home) setShared(SPACES, withChoice(shared(SPACES), this.home.space, own ? null : id)); else setShared(PICKED, id);
+    if (to !== this.agentId) { this.switchTo(to); this.loading = false; this.loadAgent(cx, to, true); }
+    cx.notify();
+  }
+  switchTo(id) {
+    this.agentId = id;
     this.node = null; this.hover = null; this.healthOpen = false; this.drag = null;
     // LIVE starts again with the new project (looking back 15 s): the old one's rows, lights and rings named
     // notes of another memory.
     this.feed = []; this.act.clear(); this.trail.clear(); this.ctxPulse.clear(); this.born.clear(); this.newLinks.clear(); this.pulseSince = null;
-    cx.notify();
-    this.loadAgent(cx, id, true);
   }
 
   // Herdr stops a render that runs past about 50 ms with "interrupted", an error no catch sees. A render
@@ -597,18 +655,19 @@ export default class AiBrain extends View {
   cutCheck() {
     const r = this.inRender; if (!r) return;
     this.inRender = null; frame.cfg = null; frame.s = null;
-    const pf = this.perfStats();
-    pf.cut++; pf.cuts = [{ at: new Date().toISOString(), stage: r.stage, parts: r.parts, nodes: r.nodes, nodeOpen: r.nodeOpen, sinceFetch: r.sinceFetch, sinceSize: r.sinceSize, sincePulseStart: r.sincePulseStart, sincePulseEnd: r.sincePulseEnd }, ...pf.cuts].slice(0, 10);
+    const pf = this.perfStats(), slowed = this.slowed();
+    paceCut(this.pace, Date.now());
+    pf.cut++; pf.cuts = [{ at: new Date().toISOString(), slowed, stage: r.stage, parts: r.parts, nodes: r.nodes, nodeOpen: r.nodeOpen, sinceFetch: r.sinceFetch, sinceSize: r.sinceSize, sincePulseStart: r.sincePulseStart, sincePulseEnd: r.sincePulseEnd }, ...pf.cuts].slice(0, 10);
     if (Date.now() - (this.perfSaved ?? 0) > 10000) { this.perfSaved = Date.now(); this.perfDump(); }
   }
   // Marks the section a render has reached, and how long each took (kept for the slow ones).
   stage(name) { const r = this.inRender; if (!r) return; const t = hiNow(); (r.parts ??= {})[r.stage] = Math.round((t - (r.last ?? r.t0)) * 10) / 10; r.stage = name; r.last = t; }
-  perfStats() { return (this.perf ??= { since: new Date().toISOString(), n: 0, avg: 0, max: 0, over: { 10: 0, 20: 0, 40: 0 }, cut: 0, cuts: [], slow: [] }); }
+  perfStats() { return (this.perf ??= newPerf(new Date().toISOString())); }
   // What the pause logic sees (is the panel shown?) and, with bench, what the host calls cost.
   probe(bench) {
     const mine = panes().filter((p) => p.mod === MOD_DIR);
     const out = { layoutPanel: Boolean(panelNode()), layoutHidden: Boolean(panelNode()?.hidden), props: Object.keys(blockProps() ?? {}),
-      mine: mine.map((p) => ({ pane: p.pane, tab: p.tab, focused: p.focused, zoomed: p.zoomed })), focusedTab: focused()?.tab ?? null, win: herdrWindow?.() ?? null, gsize: this.gsize, nodes: this.current()?.sim?.nodes.length ?? 0, links: this.current()?.sim?.links.length ?? 0, holoPts: this.holoPts ?? 0, light: this.light(), graphMs: this.fr?.ms, graphParts: this.fr?.p, tickMs: this.tickMs };
+      mine: mine.map((p) => ({ pane: p.pane, tab: p.tab, focused: p.focused, zoomed: p.zoomed })), focusedTab: focused()?.tab ?? null, home: this.home, own: this.own, agent: this.agentId, width: this.paneW, win: herdrWindow?.() ?? null, gsize: this.gsize, nodes: this.current()?.sim?.nodes.length ?? 0, links: this.current()?.sim?.links.length ?? 0, holoPts: this.holoPts ?? 0, light: this.light(), graphMs: this.fr?.ms, graphParts: this.fr?.p, tickMs: this.tickMs };
     if (bench) {
       const time = (name, fn) => { let worst = 0; const t0 = hiNow(); for (let i = 0; i < 50; i++) { const a = hiNow(); fn(); worst = Math.max(worst, hiNow() - a); } out["us_" + name] = { avg: Math.round(((hiNow() - t0) / 50) * 1000), max: Math.round(worst * 1000) }; };
       time("layout", () => layout()); time("settings", () => settings()); time("theme", () => theme()); time("panes", () => panes()); time("focused", () => focused());
@@ -624,6 +683,9 @@ export default class AiBrain extends View {
     // The tab-bar button has no panel state: drawn as it always was, nothing measured.
     if (this.role === "toggle") { try { return this.renderView(cx); } catch (e) { this.noteError(e); throw e; } }
     this.cutCheck(); this.waitDraw = null;
+    // Drawn, so the tab on screen is this copy's (unless it was opened knowing its own).
+    if (!this.home && !panelNode()) this.home = homeOf(panes(), MOD_DIR, blockProps(), focused());
+    this.drawn = true;
     const pf = this.perfStats(), t0 = hiNow(), now = Date.now();
     frame.cfg = settings(); frame.s = null;
     this.inRender = { t0, stage: "start", nodes: this.current()?.sim?.nodes.length ?? 0, nodeOpen: Boolean(this.node), sinceFetch: now - (this.fetchedAt ?? 0), sinceSize: now - (this.sizedAt ?? 0),
@@ -633,9 +695,9 @@ export default class AiBrain extends View {
       if (this.testError) { this.testError = false; throw new Error("test error (on purpose)"); }
       if (this.testSlow) { const w = this.testSlow; this.testSlow = 0; while (hiNow() - t0 < w); }
       const el = this.renderView(cx), dt = hiNow() - t0;
-      // Render length: a running average, the worst, how many passed 10 / 20 / 40 ms, and the last slow ones.
-      pf.n++; pf.avg = pf.n === 1 ? dt : pf.avg * 0.98 + dt * 0.02; pf.max = Math.max(pf.max, dt);
-      for (const k of [10, 20, 40]) if (dt > k) pf.over[k]++;
+      // Render length: the mean, the recent average, the worst, how many passed 10 / 20 / 40 ms (panel-logic.js),
+      // and the last slow ones.
+      addRender(pf, dt); paceRender((this.pace ??= newPace()), dt, Date.now());
       if (dt > 20) { this.stage("end"); const r = this.inRender; pf.slow = [{ ms: Math.round(dt), at: new Date().toISOString(), parts: r?.parts, nodeOpen: Boolean(this.node), sincePulseStart: r?.sincePulseStart, sincePulseEnd: r?.sincePulseEnd, sinceFetch: r?.sinceFetch }, ...pf.slow].slice(0, 10); }
       this.inRender = null;
       return el;
@@ -671,6 +733,7 @@ export default class AiBrain extends View {
     }
     this.stage("menu");
     const menu = this.settingsOpen ? settingsMenu(t, ui, prefs, {
+      slowed: this.slowed(),
       onChange: (name, value, cx) => { writeSetting(setShared, name, value); cx.notify(); },
       onReset: (cx) => { resetSettings(setShared); cx.notify(); },
       onClose: (cx) => { this.settingsOpen = false; this.settingsClosedAt = Date.now(); cx.notify(); },
@@ -700,7 +763,9 @@ export default class AiBrain extends View {
   header(t, agent, wide, prefs) {
     const iconButton = (id, name, onClick) => h_flex().id(id).size(26).flex_none().justify_center().items_center().rounded(6).cursor_pointer()
       .hover((s) => s.bg(t.hover)).on_mouse_down("left", stop).on_click(onClick).child(icon(name, 14, t.muted));
-    const name = agent?.name ?? (this.loading ? "Loading…" : "No project");
+    // A space whose project has no notes yet shows its name all the same.
+    const own = this.home && this.listed && !this.agentId ? this.own?.name : null;
+    const name = agent?.name ?? own ?? (this.loading ? "Loading…" : "No project");
     const hl = this.health.get(this.agentId), worth = hl?.issues?.filter((i) => i.severity !== "low").length ?? 0;
     // Health's button (mock-up 10): a triangle and how many issues are not low; yellow when there are some.
     const ALERT = "#facc15", count = String(worth), healthW = 8 + 13 + 5 + textWidth(count, S().label) + 8;
@@ -737,10 +802,10 @@ export default class AiBrain extends View {
           this.settingsOpen = !this.settingsOpen; this.picking = false; cx.notify();
         } }))
         .child(iconButton("lm-refresh", "refresh", (_e, cx) => { this.data.delete(this.agentId); this.loadAgents(cx); }))
-        .child(iconButton("lm-close", "close", () => { const m = memoryPane(); if (m) run("pane.close", { pane: m.pane }); else { const node = panelNode(); if (node) run("layout.hide", { id: node.id }); } })))
+        .child(iconButton("lm-close", "close", () => { const m = memoryPane(this.home?.tab); if (m) run("pane.close", { pane: m.pane }); else { const node = panelNode(); if (node) run("layout.hide", { id: node.id }); } })))
       // The project's title: no tabs or switches under it any more (mock-up 10).
       .child(h_flex().h(30).items_center().border_b(1).border_color(t.border)
-        .child(div().text_size(S().body).font_semibold().text_color(t.foreground).child(`${agent?.name ?? "Project"}'s memory`)));
+        .child(div().text_size(S().body).font_semibold().text_color(t.foreground).child(`${agent?.name ?? own ?? "Project"}'s memory`)));
   }
 
   searchBox(t, w = 260) {
@@ -786,13 +851,15 @@ export default class AiBrain extends View {
 
   agentMenu(t) {
     const row = (a) => {
-      const on = a.id === this.agentId;
+      const on = a.id === this.agentId || (a === this.own && !a.has && !this.agentId);
       return h_flex().id(`lm-a-${a.id}`).h(32).mx(8).px(10).gap(8).items_center().rounded(6).cursor_pointer()
         .bg(on ? t.selected : alpha(t.foreground, 0)).hover((s) => s.bg(t.hover)).on_mouse_down("left", stop)
         .on_click((_e, cx) => this.pick(a.id, cx))
         .child(div().flex_1().min_w(0).truncate().when(on, (el) => el.font_semibold()).child(a.name));
     };
-    const PINNED = pinnedNames(), pinned = this.agents.filter((a) => PINNED.includes(a.name)), rest = this.agents.filter((a) => !PINNED.includes(a.name));
+    // In a space's panel its own project comes first (mock-up 12), and not again in the lists below.
+    const own = this.home ? this.own : null, others = this.agents.filter((a) => a.id !== own?.id);
+    const PINNED = pinnedNames(), pinned = others.filter((a) => PINNED.includes(a.name)), rest = others.filter((a) => !PINNED.includes(a.name));
     const label = (text) => div().px(18).pt(8).pb(4).text_size(S().label).font_semibold().text_color(t.muted).child(text);
     // A dropdown under the picker button: fixed width, capped height, scrolls inside. A press
     // anywhere else closes it.
@@ -800,7 +867,8 @@ export default class AiBrain extends View {
       .bg(t.popover ?? t.chrome).shadow_lg().overflow_hidden()
       .on_mouse_down_out((_e, cx) => { this.picking = false; this.menuClosedAt = Date.now(); cx.notify(); })
       .child(div().id("lm-agents").max_h(458).overflow_y_scrollbar()
-        .child(v_flex().py(6).children(pinned.length ? [label("PINNED"), ...pinned.map(row), label("OTHER PROJECTS")] : [label("PROJECTS")]).children(rest.map(row))));
+        .child(v_flex().py(6).children(own ? [label("THIS SPACE"), row(own)] : []).children(pinned.length ? [label("PINNED"), ...pinned.map(row)] : [])
+          .children(rest.length ? [label(own || pinned.length ? "OTHER PROJECTS" : "PROJECTS"), ...rest.map(row)] : [])));
   }
 
   // ---- The brain ----
@@ -997,7 +1065,7 @@ export default class AiBrain extends View {
     // The LIVE box is a surface (I, D2, road a): box, texts and lights follow Herdr's theme (palUi), never the
     // canvas's Colours. A session keeps its place in the order, so its colour has the same hue as in the canvas.
     const ui0 = this.palUi, liveCol = (agent) => (agent ? (this.colorFor(agent), ui0.agents[this.agentCol.get(agent) % ui0.agents.length]) : null);
-    const debugLine = this.debug ? `${fr.fps.toFixed(0)} fps · ${this.holoPts ?? 0} pts${this.light() ? " (light)" : ""} · tick ${(this.tickMs ?? 0).toFixed(1)}/${(this.tickMax ?? 0).toFixed(0)} ms · ${fr.ms.toFixed(1)} ms (${Object.entries(fr.p).map(([k, v]) => k + " " + v.toFixed(1)).join(" ")}) · render ${(this.perf?.avg ?? 0).toFixed(1)}/${(this.perf?.max ?? 0).toFixed(0)} ms · cut ${this.perf?.cut ?? 0}` : null;
+    const debugLine = this.debug ? `${fr.fps.toFixed(0)} fps · ${this.holoPts ?? 0} pts${this.light() ? " (light)" : this.slowed() ? " (slowed)" : ""} · tick ${(this.tickMs ?? 0).toFixed(1)}/${(this.tickMax ?? 0).toFixed(0)} ms · ${fr.ms.toFixed(1)} ms (${Object.entries(fr.p).map(([k, v]) => k + " " + v.toFixed(1)).join(" ")}) · render ${(this.perf?.recent ?? 0).toFixed(1)} (mean ${(this.perf?.avg ?? 0).toFixed(1)}, max ${(this.perf?.max ?? 0).toFixed(0)}) ms · cut ${this.perf?.cut ?? 0}` : null;
     const feedBox = v_flex().absolute().left(10).top(10).gap(2).max_w(250).px(6).py(4).rounded(6).bg(alpha(t.canvas ?? t.background, 0.82)).border_1().border_color(t.border).text_size(S().tiny)
       .child(h_flex().gap(6).items_center().child(div().flex_none().w(8).h(8).rounded_full().bg(this.live.state === "ok" && !liveOff ? ui0.write : t.muted)).child(div().flex_none().font_semibold().text_color(t.foreground).child("LIVE"))
         .children(debugLine && g.width >= 640 ? [div().text_color(t.muted).child(debugLine)] : [])
