@@ -34,7 +34,7 @@ memory being used.
   **Copy cleanup request** puts a ready-made message on the clipboard, for an agent to fix its own memory.
 - **Read-only and local.** AI Brain never changes your memory and never touches the network.
 
-![The AI Brain panel with its LIVE feed (demo data)](preview.png)
+![The AI Brain panel with its LIVE feed (demo data)](assets/panel.png)
 
 ## Requirements
 
